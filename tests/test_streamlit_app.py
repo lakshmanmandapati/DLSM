@@ -1,0 +1,277 @@
+"""Streamlit tests for its authenticated API-client workflow."""
+
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+import httpx
+from streamlit.testing.v1 import AppTest
+
+from document_agent.api_client import (
+    APIAuthenticationError,
+    APIClientConfigurationError,
+    APIClientError,
+    DocumentAPIClient,
+)
+import document_agent.api_client as api_client_module
+
+
+def _click_button(app: AppTest, label: str) -> None:
+    button = next(button for button in app.button if button.label == label)
+    button.click()
+    app.run()
+
+
+class FakeDocumentAPIClient:
+    accounts: dict[str, str] = {}
+    tokens: dict[str, str] = {}
+    documents: dict[str, list[dict[str, object]]] = {}
+    expired_tokens: set[str] = set()
+
+    def __init__(self, access_token: str | None = None, **kwargs) -> None:
+        self.access_token = access_token
+
+    def register(self, username: str, password: str) -> dict[str, object]:
+        normalized = username.strip().lower()
+        if normalized in self.accounts:
+            raise APIClientError("Username is unavailable.")
+        self.accounts[normalized] = password
+        self.documents[normalized] = []
+        return {"username": normalized}
+
+    def login(self, username: str, password: str) -> dict[str, object]:
+        normalized = username.strip().lower()
+        if self.accounts.get(normalized) != password:
+            raise APIAuthenticationError("Invalid username or password.")
+        token = f"test-token-{uuid4().hex}"
+        self.tokens[token] = normalized
+        return {"access_token": token}
+
+    def logout(self) -> None:
+        self._username()
+        self.tokens.pop(self.access_token, None)
+
+    def current_account(self) -> dict[str, object]:
+        return {"username": self._username()}
+
+    def list_documents(self) -> list[dict[str, object]]:
+        return list(self.documents[self._username()])
+
+    def inspect_document(self, document_id: int) -> dict[str, object]:
+        for document in self.documents[self._username()]:
+            if document["id"] == document_id:
+                return document
+        raise APIClientError(f"No document found with ID {document_id}.")
+
+    def upload(self, filename: str, content: bytes) -> dict[str, object]:
+        username = self._username()
+        document = {
+            "id": len(self.documents[username]) + 1,
+            "name": filename,
+            "file_type": Path(filename).suffix[1:].upper(),
+            "file_size": len(content),
+            "status": "available",
+            "imported_at": "2026-01-01T00:00:00+00:00",
+            "sha256": "a" * 64,
+            "preview": content.decode("utf-8"),
+            "preview_message": None,
+            "preview_truncated": False,
+        }
+        self.documents[username].append(document)
+        return {"message": f"Imported {filename}.", "document": document}
+
+    def _username(self) -> str:
+        if self.access_token in self.expired_tokens:
+            raise APIAuthenticationError("Session expired.")
+        username = self.tokens.get(self.access_token)
+        if username is None:
+            raise APIAuthenticationError("Please log in again.")
+        return username
+
+
+class StreamlitAppTests(unittest.TestCase):
+    def setUp(self) -> None:
+        FakeDocumentAPIClient.accounts = {}
+        FakeDocumentAPIClient.tokens = {}
+        FakeDocumentAPIClient.documents = {}
+        FakeDocumentAPIClient.expired_tokens = set()
+
+    def _app_path(self) -> str:
+        return str(Path(__file__).resolve().parents[1] / "frontend" / "app.py")
+
+    def _login(self, app: AppTest, username: str = "reader") -> None:
+        app.text_input[2].set_value(username)
+        app.text_input[3].set_value("Stage7 test password!")
+        _click_button(app, "Create account")
+        self.assertIn("access_token", app.session_state)
+
+    def test_api_client_requires_https_for_remote_hosts(self) -> None:
+        self.assertEqual(
+            DocumentAPIClient(base_url="https://documents.example.test").base_url,
+            "https://documents.example.test",
+        )
+        for local_url in (
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+            "http://[::1]:8000",
+        ):
+            self.assertEqual(
+                DocumentAPIClient(base_url=local_url).base_url,
+                local_url,
+            )
+        with self.assertRaisesRegex(
+            APIClientConfigurationError,
+            "must use HTTPS for remote hosts",
+        ):
+            DocumentAPIClient(base_url="http://documents.example.test")
+
+    def test_streamlit_clears_session_after_real_api_client_401(self) -> None:
+        requests: list[httpx.Request] = []
+        token = "opaque-stage7-session-token"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.url.path == "/auth/register":
+                return httpx.Response(
+                    201,
+                    json={
+                        "id": 1,
+                        "username": "reader",
+                        "created_at": "2026-01-01T00:00:00+00:00",
+                    },
+                )
+            if request.url.path == "/auth/login":
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": token,
+                        "token_type": "bearer",
+                        "expires_at": "2026-01-01T01:00:00+00:00",
+                    },
+                )
+            if request.url.path == "/auth/me":
+                return httpx.Response(
+                    401,
+                    json={"detail": "Session expired."},
+                )
+            return httpx.Response(404, json={"detail": "Not found."})
+
+        real_client = httpx.Client
+
+        def mock_http_client(*args, **kwargs):
+            return real_client(
+                *args,
+                transport=httpx.MockTransport(handler),
+                **kwargs,
+            )
+
+        with patch.dict(
+            os.environ,
+            {"DOCUMENT_API_BASE_URL": "https://api.example.test"},
+        ), patch.object(
+            api_client_module.httpx,
+            "Client",
+            side_effect=mock_http_client,
+        ):
+            app = AppTest.from_file(self._app_path(), default_timeout=10).run()
+            app.text_input[2].set_value("reader")
+            app.text_input[3].set_value("Stage7 test password!")
+            _click_button(app, "Create account")
+
+        self.assertNotIn("access_token", app.session_state)
+        self.assertIn(
+            "Your session expired. Please log in again.",
+            [message.value for message in app.info],
+        )
+        self.assertTrue(
+            any(
+                request.url.path == "/auth/me"
+                and request.headers.get("authorization") == f"Bearer {token}"
+                for request in requests
+            )
+        )
+        self.assertNotIn(
+            token,
+            " ".join(
+                str(element.value)
+                for element in (*app.text, *app.success, *app.info, *app.error)
+            ),
+        )
+
+    def test_account_can_upload_navigate_and_inspect_own_document(self) -> None:
+        with patch.object(
+            api_client_module,
+            "DocumentAPIClient",
+            FakeDocumentAPIClient,
+        ):
+            app = AppTest.from_file(self._app_path(), default_timeout=10).run()
+            self.assertFalse(app.exception)
+            self._login(app)
+
+            app.sidebar.radio[0].set_value("Add Document")
+            app.run()
+            app.file_uploader[0].upload(
+                "session.txt",
+                b"Private session report",
+                "text/plain",
+            )
+            _click_button(app, "Add document")
+            self.assertIn("Imported session.txt.", [message.value for message in app.success])
+
+            app.sidebar.radio[0].set_value("Document Library")
+            app.run()
+            self.assertIn("session.txt", str(app.dataframe[0].value))
+
+            app.sidebar.radio[0].set_value("Inspect Document")
+            app.run()
+            app.number_input[0].set_value(1)
+            _click_button(app, "Inspect document")
+
+            self.assertEqual(app.subheader[0].value, "session.txt")
+            self.assertIn("Private session report", [value.value for value in app.text])
+            self.assertFalse(app.exception)
+
+    def test_unknown_document_id_displays_error(self) -> None:
+        with patch.object(
+            api_client_module,
+            "DocumentAPIClient",
+            FakeDocumentAPIClient,
+        ):
+            app = AppTest.from_file(self._app_path(), default_timeout=10).run()
+            self._login(app)
+            app.sidebar.radio[0].set_value("Inspect Document")
+            app.run()
+            app.number_input[0].set_value(999)
+            _click_button(app, "Inspect document")
+
+            self.assertIn("No document found with ID 999.", app.error[0].value)
+            self.assertFalse(app.exception)
+
+    def test_logout_and_expired_session_clear_local_authentication(self) -> None:
+        with patch.object(
+            api_client_module,
+            "DocumentAPIClient",
+            FakeDocumentAPIClient,
+        ):
+            app = AppTest.from_file(self._app_path(), default_timeout=10).run()
+            self._login(app)
+            token = app.session_state["access_token"]
+            FakeDocumentAPIClient.expired_tokens.add(token)
+            app.run()
+
+            self.assertNotIn("access_token", app.session_state)
+            self.assertTrue(app.text_input)
+            self.assertIn(
+                "Your session expired. Please log in again.",
+                [message.value for message in app.info],
+            )
+
+            self._login(app, "another-reader")
+            _click_button(app, "Log out")
+            self.assertNotIn("access_token", app.session_state)
+
+
+if __name__ == "__main__":
+    unittest.main()
