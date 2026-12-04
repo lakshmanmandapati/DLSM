@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from shutil import copyfileobj
 from typing import BinaryIO, Iterable, Literal
+from uuid import uuid4
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -30,6 +31,7 @@ from document_agent.file_storage import (
 )
 from document_agent.readers import (
     NoExtractableTextError,
+    PDFReader,
     ReadResult,
     ReaderError,
     reader_for_path,
@@ -66,6 +68,8 @@ def _content_hash(path: Path) -> str:
 def _read_document(path: Path, import_dir: Path) -> ReadResult:
     reader = reader_for_path(path, import_dir)
     try:
+        if isinstance(reader, PDFReader):
+            return reader.read_for_import()
         return reader.read()
     except NoExtractableTextError:
         raise
@@ -92,6 +96,45 @@ def _remove_unreferenced_copy(
         )
 
 
+def _has_duplicate_content(
+    content_hash: str,
+    *,
+    catalogue_path: Path | None,
+    session: Session | None,
+    owner_id: int | None,
+) -> bool:
+    return any(
+        document.get("sha256") == content_hash
+        for document in list_documents(
+            catalogue_path=catalogue_path,
+            session=session,
+            owner_id=owner_id,
+        )
+        if document.get("sha256")
+    )
+
+
+def _lock_owner_content(
+    session: Session,
+    *,
+    owner_id: int,
+    content_hash: str,
+) -> None:
+    try:
+        session.execute(
+            text(
+                "SELECT pg_advisory_xact_lock("
+                ":owner_id, hashtext(:content_hash))"
+            ),
+            {"owner_id": owner_id, "content_hash": content_hash},
+        )
+    except SQLAlchemyError as error:
+        session.rollback()
+        raise CatalogueError(
+            "Could not safely check owner-scoped duplicate content."
+        ) from error
+
+
 def _persist_validated_document(
     source: Path,
     read_result: ReadResult,
@@ -102,7 +145,9 @@ def _persist_validated_document(
     session: Session | None,
     owner_id: int | None,
 ) -> ImportOutcome:
-    if owner_id is not None and catalogue_path is None:
+    owner_scoped_import = owner_id is not None and catalogue_path is None
+    if owner_scoped_import:
+        assert owner_id is not None
         if session is None:
             with session_scope() as active_session:
                 return _persist_validated_document(
@@ -114,29 +159,35 @@ def _persist_validated_document(
                     session=active_session,
                     owner_id=owner_id,
                 )
+        _lock_owner_content(
+            session,
+            owner_id=owner_id,
+            content_hash=content_hash,
+        )
         try:
-            session.execute(
-                text(
-                    "SELECT pg_advisory_xact_lock("
-                    ":owner_id, hashtext(:content_hash))"
-                ),
-                {"owner_id": owner_id, "content_hash": content_hash},
+            is_duplicate = _has_duplicate_content(
+                content_hash,
+                catalogue_path=catalogue_path,
+                session=session,
+                owner_id=owner_id,
             )
+            session.commit()
         except SQLAlchemyError as error:
+            session.rollback()
             raise CatalogueError(
                 "Could not safely check owner-scoped duplicate content."
             ) from error
+    else:
+        is_duplicate = _has_duplicate_content(
+            content_hash,
+            catalogue_path=catalogue_path,
+            session=session,
+            owner_id=owner_id,
+        )
+        if catalogue_path is None and session is not None:
+            session.commit()
 
-    existing_documents = list_documents(
-        catalogue_path=catalogue_path,
-        session=session,
-        owner_id=owner_id,
-    )
-    if any(
-        document.get("sha256") == content_hash
-        for document in existing_documents
-        if document.get("sha256")
-    ):
+    if is_duplicate:
         return ImportOutcome(
             "skipped",
             source.name,
@@ -146,7 +197,8 @@ def _persist_validated_document(
 
     extension = source.suffix.lower()
     owner_prefix = f"user-{owner_id}-" if owner_id is not None else ""
-    stored_name = f"{owner_prefix}{content_hash}{extension}"
+    unique_suffix = f"-{uuid4().hex}" if owner_scoped_import else ""
+    stored_name = f"{owner_prefix}{content_hash}{unique_suffix}{extension}"
     try:
         stored_file = copy_into_storage(source, stored_name, storage_dir)
     except (OSError, StorageError) as error:
@@ -156,6 +208,34 @@ def _persist_validated_document(
 
     persistence_succeeded = False
     try:
+        if owner_scoped_import:
+            assert owner_id is not None
+            _lock_owner_content(
+                session,
+                owner_id=owner_id,
+                content_hash=content_hash,
+            )
+            try:
+                is_duplicate = _has_duplicate_content(
+                    content_hash,
+                    catalogue_path=catalogue_path,
+                    session=session,
+                    owner_id=owner_id,
+                )
+                if is_duplicate:
+                    session.commit()
+                    return ImportOutcome(
+                        "skipped",
+                        source.name,
+                        "Identical content is already in the catalogue.",
+                        reason="duplicate",
+                    )
+            except SQLAlchemyError as error:
+                session.rollback()
+                raise CatalogueError(
+                    "Could not safely check owner-scoped duplicate content."
+                ) from error
+
         try:
             document = add_imported_record(
                 source.name,
@@ -180,10 +260,16 @@ def _persist_validated_document(
                 catalogue_path=catalogue_path,
             )
 
+    display_number = document.get("owner_document_number")
+    imported_message = (
+        f"Imported as Document No. {display_number}."
+        if display_number is not None
+        else f"Imported as document ID {document['id']}."
+    )
     return ImportOutcome(
         "imported",
         source.name,
-        f"Imported as document ID {document['id']}.",
+        imported_message,
         document,
     )
 

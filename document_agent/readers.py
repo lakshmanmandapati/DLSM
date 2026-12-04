@@ -86,6 +86,13 @@ class PDFReader(DocumentReader):
     """Extract selectable PDF text while retaining nonblank pages."""
 
     def read(self) -> ReadResult:
+        return self._read(allow_no_text=False)
+
+    def read_for_import(self) -> ReadResult:
+        """Validate a PDF for queuing even when its pages require OCR."""
+        return self._read(allow_no_text=True)
+
+    def _read(self, *, allow_no_text: bool) -> ReadResult:
         path = self._checked_path()
         try:
             pdf = PdfReader(path)
@@ -94,7 +101,7 @@ class PDFReader(DocumentReader):
             raise ReaderError(f"Could not read PDF file {path.name}.") from error
 
         content = "\n".join(text for text in page_text if text.strip())
-        if not content:
+        if not content and not allow_no_text:
             raise NoExtractableTextError(
                 f"No selectable text found in {path.name}; OCR may be required."
             )

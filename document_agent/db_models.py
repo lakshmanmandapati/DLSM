@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -125,6 +126,11 @@ class DocumentModel(Base):
         ),
         Index("ix_documents_owner_id", "owner_id"),
         UniqueConstraint("owner_id", "sha256", name="uq_documents_owner_sha256"),
+        UniqueConstraint(
+            "owner_id",
+            "owner_document_number",
+            name="uq_documents_owner_document_number",
+        ),
         UniqueConstraint("storage_path", name="uq_documents_storage_path"),
     )
 
@@ -150,6 +156,7 @@ class DocumentModel(Base):
             name="fk_documents_owner_id_users",
         )
     )
+    owner_document_number: Mapped[int | None] = mapped_column(Integer)
     collection_id: Mapped[int | None] = mapped_column(
         ForeignKey(
             "collections.id",
@@ -211,3 +218,126 @@ class VersionModel(Base):
     storage_path: Mapped[str | None] = mapped_column(Text)
 
     document: Mapped[DocumentModel] = relationship(back_populates="versions")
+    processing_job: Mapped["ProcessingJobModel | None"] = relationship(
+        back_populates="version",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    extracted_pages: Mapped[list["ExtractedPageModel"]] = relationship(
+        back_populates="version",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class ProcessingJobModel(Base):
+    __tablename__ = "processing_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'completed', 'failed')",
+            name="ck_processing_jobs_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_processing_jobs_attempt_count",
+        ),
+        CheckConstraint(
+            "error_summary IS NULL OR length(error_summary) <= 1000",
+            name="ck_processing_jobs_error_summary_length",
+        ),
+        CheckConstraint(
+            "status != 'processing' OR "
+            "(claim_token IS NOT NULL AND lease_expires_at IS NOT NULL)",
+            name="ck_processing_jobs_claim",
+        ),
+        Index(
+            "ix_processing_jobs_pending_created_at",
+            "created_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "ix_processing_jobs_pending_eligibility",
+            "next_attempt_at",
+            "created_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "ix_processing_jobs_expired_lease",
+            "lease_expires_at",
+            postgresql_where=text("status = 'processing'"),
+        ),
+        UniqueConstraint("version_id", name="uq_processing_jobs_version_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
+    version_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            "versions.id",
+            ondelete="CASCADE",
+            name="fk_processing_jobs_version_id_versions",
+        ),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="pending",
+    )
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    claim_token: Mapped[str | None] = mapped_column(String(64))
+    error_summary: Mapped[str | None] = mapped_column(String(1000))
+
+    version: Mapped["VersionModel"] = relationship(back_populates="processing_job")
+
+
+class ExtractedPageModel(Base):
+    __tablename__ = "extracted_pages"
+    __table_args__ = (
+        CheckConstraint("page_number > 0", name="ck_extracted_pages_page_number"),
+        CheckConstraint(
+            "status IN ('extracted', 'ocr_extracted', 'unreadable')",
+            name="ck_extracted_pages_status",
+        ),
+        CheckConstraint(
+            "error_description IS NULL OR length(error_description) <= 500",
+            name="ck_extracted_pages_error_description_length",
+        ),
+        UniqueConstraint(
+            "version_id",
+            "page_number",
+            name="uq_extracted_pages_version_page",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
+    version_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            "versions.id",
+            ondelete="CASCADE",
+            name="fk_extracted_pages_version_id_versions",
+        ),
+        nullable=False,
+    )
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    extracted_text: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    error_description: Mapped[str | None] = mapped_column(String(500))
+
+    version: Mapped["VersionModel"] = relationship(back_populates="extracted_pages")

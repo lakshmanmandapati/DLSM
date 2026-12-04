@@ -10,6 +10,9 @@ from document_agent.database import session_context, session_scope
 from document_agent.db_models import (
     CollectionModel,
     DocumentModel,
+    ExtractedPageModel,
+    ProcessingJobModel,
+    UserModel,
     VersionModel,
 )
 from sqlalchemy.orm import Session
@@ -17,6 +20,32 @@ from sqlalchemy.orm import Session
 
 class PostgresCatalogueError(RuntimeError):
     """Raised when a PostgreSQL catalogue operation fails."""
+
+
+def _enqueue_owned_version(
+    session: Session,
+    version: VersionModel,
+    owner_id: int | None,
+) -> None:
+    if owner_id is not None and version.storage_path:
+        session.add(ProcessingJobModel(version_id=version.id))
+
+
+def _allocate_owner_document_number(session: Session, owner_id: int) -> int:
+    locked_owner_id = session.scalar(
+        select(UserModel.id)
+        .where(UserModel.id == owner_id)
+        .with_for_update()
+    )
+    if locked_owner_id is None:
+        raise PostgresCatalogueError("Could not allocate a document number for owner.")
+
+    current_max = session.scalar(
+        select(func.max(DocumentModel.owner_document_number)).where(
+            DocumentModel.owner_id == owner_id
+        )
+    )
+    return (current_max or 0) + 1
 
 
 def _record(document: DocumentModel) -> dict[str, Any]:
@@ -36,6 +65,7 @@ def _record(document: DocumentModel) -> dict[str, Any]:
         ),
         "description": document.description,
         "owner_id": document.owner_id,
+        "owner_document_number": document.owner_document_number,
     }
 
 
@@ -78,6 +108,118 @@ def get_document(
         raise PostgresCatalogueError("Could not inspect PostgreSQL document.") from error
 
 
+def get_processing_status(
+    document_id: int,
+    *,
+    owner_id: int,
+    session: Session | None = None,
+) -> dict[str, Any] | None:
+    """Return the latest owned document version's processing state."""
+    try:
+        with session_context(session) as active_session:
+            row = active_session.execute(
+                select(
+                    DocumentModel.id.label("document_id"),
+                    VersionModel.version_number.label("version_number"),
+                    ProcessingJobModel.status.label("job_status"),
+                    ProcessingJobModel.attempt_count,
+                    ProcessingJobModel.created_at,
+                    ProcessingJobModel.started_at,
+                    ProcessingJobModel.completed_at,
+                )
+                .outerjoin(
+                    VersionModel,
+                    VersionModel.document_id == DocumentModel.id,
+                )
+                .outerjoin(
+                    ProcessingJobModel,
+                    ProcessingJobModel.version_id == VersionModel.id,
+                )
+                .where(
+                    DocumentModel.id == document_id,
+                    DocumentModel.owner_id == owner_id,
+                )
+                .order_by(VersionModel.version_number.desc().nullslast())
+                .limit(1)
+            ).mappings().one_or_none()
+            return dict(row) if row is not None else None
+    except SQLAlchemyError as error:
+        raise PostgresCatalogueError(
+            "Could not retrieve PostgreSQL processing status."
+        ) from error
+
+
+def get_extracted_pages(
+    document_id: int,
+    *,
+    owner_id: int,
+    limit: int,
+    offset: int,
+    session: Session | None = None,
+) -> dict[str, Any] | None:
+    """Return a bounded page of extraction results for the latest owned version."""
+    try:
+        with session_context(session) as active_session:
+            version = active_session.execute(
+                select(
+                    DocumentModel.id.label("document_id"),
+                    VersionModel.id.label("version_id"),
+                    VersionModel.version_number.label("version_number"),
+                )
+                .outerjoin(
+                    VersionModel,
+                    VersionModel.document_id == DocumentModel.id,
+                )
+                .where(
+                    DocumentModel.id == document_id,
+                    DocumentModel.owner_id == owner_id,
+                )
+                .order_by(VersionModel.version_number.desc().nullslast())
+                .limit(1)
+            ).mappings().one_or_none()
+            if version is None:
+                return None
+
+            version_id = version["version_id"]
+            if version_id is None:
+                return {
+                    "document_id": version["document_id"],
+                    "version_number": None,
+                    "total": 0,
+                    "pages": [],
+                }
+
+            page_filter = ExtractedPageModel.version_id == version_id
+            total = active_session.scalar(
+                select(func.count()).select_from(ExtractedPageModel).where(page_filter)
+            )
+            pages = active_session.scalars(
+                select(ExtractedPageModel)
+                .where(page_filter)
+                .order_by(ExtractedPageModel.page_number)
+                .limit(limit)
+                .offset(offset)
+            ).all()
+            return {
+                "document_id": version["document_id"],
+                "version_number": version["version_number"],
+                "total": total or 0,
+                "pages": [
+                    {
+                        "page_number": page.page_number,
+                        "extracted_text": page.extracted_text,
+                        "status": page.status,
+                        "error_description": page.error_description,
+                    }
+                    for page in pages
+                ],
+            }
+    except SQLAlchemyError as error:
+        raise PostgresCatalogueError(
+            "Could not retrieve PostgreSQL extracted pages."
+        ) from error
+
+
 def insert_document(
     name: str,
     file_type: str,
@@ -97,6 +239,11 @@ def insert_document(
 ) -> dict[str, Any]:
     try:
         with session_context(session) as active_session:
+            owner_document_number = (
+                _allocate_owner_document_number(active_session, owner_id)
+                if owner_id is not None
+                else None
+            )
             document = DocumentModel(
                 id=document_id,
                 name=name,
@@ -110,21 +257,23 @@ def insert_document(
                 collection_id=collection_id,
                 description=description,
                 owner_id=owner_id,
+                owner_document_number=owner_document_number,
             )
             active_session.add(document)
             active_session.flush()
             if create_version:
-                active_session.add(
-                    VersionModel(
-                        document_id=document.id,
-                        version_number=1,
-                        file_size=file_size,
-                        sha256=sha256 or None,
-                        imported_at=document.imported_at,
-                        page_count=page_count,
-                        storage_path=storage_path or None,
-                    )
+                version = VersionModel(
+                    document_id=document.id,
+                    version_number=1,
+                    file_size=file_size,
+                    sha256=sha256 or None,
+                    imported_at=document.imported_at,
+                    page_count=page_count,
+                    storage_path=storage_path or None,
                 )
+                active_session.add(version)
+                active_session.flush()
+                _enqueue_owned_version(active_session, version, owner_id)
             active_session.commit()
             active_session.refresh(document)
             return _record(document)
@@ -199,6 +348,8 @@ def add_version(
 ) -> dict[str, Any]:
     try:
         with session_scope() as session:
+            document = session.get(DocumentModel, document_id)
+            owner_id = document.owner_id if document is not None else None
             version_number = (
                 session.scalar(
                     select(func.max(VersionModel.version_number)).where(
@@ -216,6 +367,8 @@ def add_version(
                 storage_path=storage_path,
             )
             session.add(version)
+            session.flush()
+            _enqueue_owned_version(session, version, owner_id)
             session.commit()
             session.refresh(version)
             return {

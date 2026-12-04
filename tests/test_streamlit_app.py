@@ -28,7 +28,11 @@ class FakeDocumentAPIClient:
     accounts: dict[str, str] = {}
     tokens: dict[str, str] = {}
     documents: dict[str, list[dict[str, object]]] = {}
+    processing_results: dict[tuple[str, int], dict[str, object]] = {}
+    page_results: dict[tuple[str, int], dict[str, object]] = {}
     expired_tokens: set[str] = set()
+    next_document_id = 100
+    action_document_ids: list[int] = []
 
     def __init__(self, access_token: str | None = None, **kwargs) -> None:
         self.access_token = access_token
@@ -60,15 +64,39 @@ class FakeDocumentAPIClient:
         return list(self.documents[self._username()])
 
     def inspect_document(self, document_id: int) -> dict[str, object]:
+        self.action_document_ids.append(document_id)
         for document in self.documents[self._username()]:
             if document["id"] == document_id:
                 return document
         raise APIClientError(f"No document found with ID {document_id}.")
 
+    def processing_status(self, document_id: int) -> dict[str, object]:
+        self.action_document_ids.append(document_id)
+        return self.processing_results[(self._username(), document_id)]
+
+    def extracted_pages(
+        self,
+        document_id: int,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, object]:
+        self.action_document_ids.append(document_id)
+        result = self.page_results[(self._username(), document_id)]
+        return {
+            **result,
+            "limit": limit,
+            "offset": offset,
+            "pages": result["pages"][offset : offset + limit],
+        }
+
     def upload(self, filename: str, content: bytes) -> dict[str, object]:
         username = self._username()
+        document_id = self.next_document_id
+        self.__class__.next_document_id += 1
         document = {
-            "id": len(self.documents[username]) + 1,
+            "id": document_id,
+            "owner_document_number": len(self.documents[username]) + 1,
             "name": filename,
             "file_type": Path(filename).suffix[1:].upper(),
             "file_size": len(content),
@@ -80,6 +108,22 @@ class FakeDocumentAPIClient:
             "preview_truncated": False,
         }
         self.documents[username].append(document)
+        self.processing_results[(username, document_id)] = {
+            "document_id": document_id,
+            "version_number": 1,
+            "status": "pending",
+            "attempt_count": 0,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "started_at": None,
+            "completed_at": None,
+            "error_summary": None,
+        }
+        self.page_results[(username, document_id)] = {
+            "document_id": document_id,
+            "version_number": 1,
+            "total": 0,
+            "pages": [],
+        }
         return {"message": f"Imported {filename}.", "document": document}
 
     def _username(self) -> str:
@@ -96,7 +140,11 @@ class StreamlitAppTests(unittest.TestCase):
         FakeDocumentAPIClient.accounts = {}
         FakeDocumentAPIClient.tokens = {}
         FakeDocumentAPIClient.documents = {}
+        FakeDocumentAPIClient.processing_results = {}
+        FakeDocumentAPIClient.page_results = {}
         FakeDocumentAPIClient.expired_tokens = set()
+        FakeDocumentAPIClient.next_document_id = 100
+        FakeDocumentAPIClient.action_document_ids = []
 
     def _app_path(self) -> str:
         return str(Path(__file__).resolve().parents[1] / "frontend" / "app.py")
@@ -126,6 +174,70 @@ class StreamlitAppTests(unittest.TestCase):
             "must use HTTPS for remote hosts",
         ):
             DocumentAPIClient(base_url="http://documents.example.test")
+
+    def test_api_client_uses_authenticated_processing_endpoints(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.url.path.endswith("/processing-status"):
+                return httpx.Response(
+                    200,
+                    json={"document_id": 7, "status": "pending"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "document_id": 7,
+                    "total": 0,
+                    "offset": 10,
+                    "limit": 10,
+                    "pages": [],
+                },
+            )
+
+        real_client = httpx.Client
+
+        def mock_http_client(*args, **kwargs):
+            return real_client(
+                *args,
+                transport=httpx.MockTransport(handler),
+                **kwargs,
+            )
+
+        with patch.object(
+            api_client_module.httpx,
+            "Client",
+            side_effect=mock_http_client,
+        ):
+            client = DocumentAPIClient(
+                "private-session-token",
+                base_url="https://api.example.test",
+            )
+            self.assertEqual(
+                client.processing_status(7)["status"],
+                "pending",
+            )
+            self.assertEqual(
+                client.extracted_pages(7, limit=10, offset=10)["total"],
+                0,
+            )
+
+        self.assertEqual(
+            [request.url.path for request in requests],
+            [
+                "/documents/7/processing-status",
+                "/documents/7/pages",
+            ],
+        )
+        self.assertEqual(str(requests[1].url.params), "limit=10&offset=10")
+        self.assertTrue(
+            all(
+                request.headers["authorization"]
+                == "Bearer private-session-token"
+                for request in requests
+            )
+        )
 
     def test_streamlit_clears_session_after_real_api_client_401(self) -> None:
         requests: list[httpx.Request] = []
@@ -223,6 +335,8 @@ class StreamlitAppTests(unittest.TestCase):
             app.sidebar.radio[0].set_value("Document Library")
             app.run()
             self.assertIn("session.txt", str(app.dataframe[0].value))
+            self.assertIn("Document No.", app.dataframe[0].value.columns)
+            self.assertNotIn("id", app.dataframe[0].value.columns)
 
             app.sidebar.radio[0].set_value("Inspect Document")
             app.run()
@@ -230,7 +344,112 @@ class StreamlitAppTests(unittest.TestCase):
             _click_button(app, "Inspect document")
 
             self.assertEqual(app.subheader[0].value, "session.txt")
+            self.assertEqual(app.number_input[0].label, "Document No.")
             self.assertIn("Private session report", [value.value for value in app.text])
+            self.assertIn("**Document No.:** 1", [value.value for value in app.markdown])
+            self.assertNotIn("**ID:** 100", [value.value for value in app.markdown])
+            self.assertEqual(FakeDocumentAPIClient.action_document_ids, [100, 100, 100])
+            self.assertIn("Processing: Pending", [message.value for message in app.info])
+            self.assertIn(
+                "No extracted pages are available yet.",
+                [message.value for message in app.info],
+            )
+            self.assertFalse(app.exception)
+
+    def test_streamlit_displays_processing_states_and_extracted_pages(self) -> None:
+        with patch.object(
+            api_client_module,
+            "DocumentAPIClient",
+            FakeDocumentAPIClient,
+        ):
+            app = AppTest.from_file(self._app_path(), default_timeout=10).run()
+            self._login(app)
+            app.sidebar.radio[0].set_value("Add Document")
+            app.run()
+            app.file_uploader[0].upload(
+                "completed.txt",
+                b"processed source",
+                "text/plain",
+            )
+            _click_button(app, "Add document")
+
+            document_id = int(FakeDocumentAPIClient.documents["reader"][0]["id"])
+            FakeDocumentAPIClient.processing_results[("reader", document_id)].update(
+                {
+                    "status": "failed",
+                    "attempt_count": 3,
+                    "error_summary": "Processing failed after the configured retry limit.",
+                }
+            )
+            FakeDocumentAPIClient.page_results[("reader", document_id)].update(
+                {
+                    "total": 2,
+                    "pages": [
+                        {
+                            "page_number": 1,
+                            "extracted_text": "Visible extracted page text",
+                            "status": "extracted",
+                            "error_summary": None,
+                        },
+                        {
+                            "page_number": 2,
+                            "extracted_text": None,
+                            "status": "unreadable",
+                            "error_summary": "This page could not be extracted.",
+                        },
+                    ],
+                }
+            )
+
+            app.sidebar.radio[0].set_value("Inspect Document")
+            app.run()
+            app.number_input[0].set_value(1)
+            _click_button(app, "Inspect document")
+
+            self.assertIn("Processing: Failed", [message.value for message in app.error])
+            self.assertIn(
+                "Visible extracted page text",
+                [value.value for value in app.text],
+            )
+            self.assertIn(
+                "This page could not be extracted.",
+                [message.value for message in app.warning],
+            )
+            self.assertFalse(app.exception)
+
+            FakeDocumentAPIClient.processing_results[("reader", document_id)]["status"] = (
+                "running"
+            )
+            _click_button(app, "Refresh processing status")
+            self.assertIn(
+                "Processing: Running",
+                [message.value for message in app.info],
+            )
+
+            FakeDocumentAPIClient.processing_results[("reader", document_id)]["status"] = (
+                "completed"
+            )
+            _click_button(app, "Refresh processing status")
+            self.assertIn(
+                "Processing: Completed",
+                [message.value for message in app.success],
+            )
+
+            FakeDocumentAPIClient.processing_results[("reader", document_id)]["status"] = (
+                "not_queued"
+            )
+            FakeDocumentAPIClient.page_results[("reader", document_id)].update(
+                {"total": 0, "pages": []}
+            )
+            _click_button(app, "Refresh processing status")
+            self.assertIn(
+                "Processing has not been queued for this document.",
+                [message.value for message in app.info],
+            )
+            self.assertIn(
+                "No extracted pages are available yet.",
+                [message.value for message in app.info],
+            )
             self.assertFalse(app.exception)
 
     def test_unknown_document_id_displays_error(self) -> None:
@@ -241,12 +460,19 @@ class StreamlitAppTests(unittest.TestCase):
         ):
             app = AppTest.from_file(self._app_path(), default_timeout=10).run()
             self._login(app)
+            FakeDocumentAPIClient.documents["reader"].append(
+                {
+                    "id": 999,
+                    "owner_document_number": 1,
+                    "name": "known document",
+                }
+            )
             app.sidebar.radio[0].set_value("Inspect Document")
             app.run()
             app.number_input[0].set_value(999)
             _click_button(app, "Inspect document")
 
-            self.assertIn("No document found with ID 999.", app.error[0].value)
+            self.assertIn("No document found with Document No. 999.", app.error[0].value)
             self.assertFalse(app.exception)
 
     def test_logout_and_expired_session_clear_local_authentication(self) -> None:
