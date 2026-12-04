@@ -14,7 +14,8 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
-from sqlalchemy import delete, or_, select
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from sqlalchemy import delete, event, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -28,6 +29,8 @@ from document_agent.database import DatabaseConfigurationError, get_engine
 from document_agent.db_models import (
     CollectionModel,
     DocumentModel,
+    ExtractedPageModel,
+    ProcessingJobModel,
     UserModel,
     UserSessionModel,
     VersionModel,
@@ -128,6 +131,30 @@ def _upload_name() -> str:
     return f"stage5-test-{uuid4().hex}.txt"
 
 
+def _pdf_bytes(page_text: str | None) -> bytes:
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=300)
+    if page_text is not None:
+        font = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})}
+        )
+        stream = DecodedStreamObject()
+        stream.set_data(
+            f"BT /F1 12 Tf 10 100 Td ({page_text}) Tj ET".encode("ascii")
+        )
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
 def _create_account(
     client: TestClient,
     username: str | None = None,
@@ -162,8 +189,10 @@ def authenticated_api_client(api_client: TestClient) -> TestClient:
 
 def test_upload_list_and_detail_do_not_expose_storage_path(
     authenticated_api_client: TestClient,
+    api_test_engine,
 ) -> None:
     api_client = authenticated_api_client
+    owner_id = api_client.get("/auth/me").json()["id"]
     filename = _upload_name()
     response = api_client.post(
         "/documents/upload",
@@ -175,6 +204,26 @@ def test_upload_list_and_detail_do_not_expose_storage_path(
     assert uploaded["name"] == filename
     assert "storage_path" not in uploaded
     assert len(uploaded["sha256"]) == 64
+    with Session(api_test_engine) as session:
+        document = session.get(DocumentModel, uploaded["id"])
+        version = session.scalar(
+            select(VersionModel).where(
+                VersionModel.document_id == uploaded["id"]
+            )
+        )
+        assert document is not None
+        assert version is not None
+        jobs = session.scalars(
+            select(ProcessingJobModel).where(
+                ProcessingJobModel.version_id == version.id
+            )
+        ).all()
+        assert len(jobs) == 1
+        assert jobs[0].status == "pending"
+        assert jobs[0].version_id == version.id
+        assert document.owner_id == owner_id
+        assert version.document.owner.id == owner_id
+        assert not hasattr(jobs[0], "owner_id")
 
     collection_name = f"stage5-test-{uuid4().hex}"
     collection = create_collection(collection_name)
@@ -202,6 +251,7 @@ def test_upload_list_and_detail_do_not_expose_storage_path(
 
 def test_api_duplicate_unsupported_and_unknown_document_responses(
     authenticated_api_client: TestClient,
+    api_test_engine,
 ) -> None:
     api_client = authenticated_api_client
     contents = f"unique API upload {uuid4().hex}".encode()
@@ -222,6 +272,22 @@ def test_api_duplicate_unsupported_and_unknown_document_responses(
     assert duplicate.status_code == 409
     assert "Identical content" in duplicate.json()["detail"]
     assert unsupported.status_code == 415
+    with Session(api_test_engine) as session:
+        version_ids = select(VersionModel.id).where(
+            VersionModel.document_id == first.json()["document"]["id"]
+        )
+        assert session.scalar(
+            select(ProcessingJobModel.id).where(
+                ProcessingJobModel.version_id.in_(version_ids)
+            )
+        ) is not None
+        assert len(
+            session.scalars(
+                select(ProcessingJobModel).where(
+                    ProcessingJobModel.version_id.in_(version_ids)
+                )
+            ).all()
+        ) == 1
     missing = api_client.get("/documents/2147483647")
     assert missing.status_code == 404
     assert missing.json()["detail"] == "Document ID was not found."
@@ -286,10 +352,21 @@ def test_api_preview_reports_missing_and_unreadable_managed_files(
     )
 
 
-def test_api_validates_filters_and_reports_ocr_requirement(
+def test_api_accepts_scanned_pdf_without_running_synchronous_ocr(
     authenticated_api_client: TestClient,
+    api_test_engine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     api_client = authenticated_api_client
+    import document_agent.page_extractor as page_extractor
+    import document_agent.worker as worker
+
+    def unexpected_extraction(*args, **kwargs):
+        raise AssertionError("upload must not invoke page extraction")
+
+    monkeypatch.setattr(page_extractor, "extract_document_pages", unexpected_extraction)
+    monkeypatch.setattr(worker, "extract_document_pages", unexpected_extraction)
+
     assert api_client.get("/documents", params={"limit": 0}).status_code == 422
     assert api_client.get("/documents", params={"limit": 101}).status_code == 422
     assert api_client.get("/documents", params={"file_type": "DOCX"}).status_code == 422
@@ -299,23 +376,469 @@ def test_api_validates_filters_and_reports_ocr_requirement(
     assert "/documents/upload" in specification.json()["paths"]
     assert api_client.get("/docs").status_code == 200
 
-    pdf_buffer = BytesIO()
-    writer = PdfWriter()
-    writer.add_blank_page(width=72, height=72)
-    writer.write(pdf_buffer)
+    filename = f"stage5-test-{uuid4().hex}.pdf"
     response = api_client.post(
         "/documents/upload",
         files={
             "file": (
-                f"stage5-test-{uuid4().hex}.pdf",
-                pdf_buffer.getvalue(),
+                filename,
+                _pdf_bytes(None),
                 "application/pdf",
             )
         },
     )
 
-    assert response.status_code == 422
-    assert "OCR may be required" in response.json()["detail"]
+    assert response.status_code == 201
+    document_id = response.json()["document"]["id"]
+    with Session(api_test_engine) as session:
+        version = session.scalar(
+            select(VersionModel).where(
+                VersionModel.document_id == document_id
+            )
+        )
+        assert version is not None
+        job = session.scalar(
+            select(ProcessingJobModel).where(
+                ProcessingJobModel.version_id == version.id
+            )
+        )
+        assert job is not None
+        assert job.status == "pending"
+        assert session.scalar(
+            select(ExtractedPageModel.id).where(
+                ExtractedPageModel.version_id == version.id
+            )
+        ) is None
+
+    detail = api_client.get(f"/documents/{document_id}")
+    assert detail.status_code == 200
+    assert detail.json()["preview"] is None
+    assert "OCR may be required" in detail.json()["preview_message"]
+
+
+def test_selectable_pdf_upload_remains_readable_and_is_queued(
+    authenticated_api_client: TestClient,
+    api_test_engine,
+) -> None:
+    response = authenticated_api_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                f"stage5-test-{uuid4().hex}.pdf",
+                _pdf_bytes("Selectable PDF content"),
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 201
+    document_id = response.json()["document"]["id"]
+    detail = authenticated_api_client.get(f"/documents/{document_id}")
+    assert detail.status_code == 200
+    assert "Selectable PDF content" in detail.json()["preview"]
+    with Session(api_test_engine) as session:
+        version = session.scalar(
+            select(VersionModel).where(
+                VersionModel.document_id == document_id
+            )
+        )
+        assert version is not None
+        assert version.page_count == 1
+        jobs = session.scalars(
+            select(ProcessingJobModel).where(
+                ProcessingJobModel.version_id == version.id
+            )
+        ).all()
+        assert len(jobs) == 1
+        assert jobs[0].status == "pending"
+
+
+def test_corrupted_pdf_upload_is_rejected_without_processing_job(
+    authenticated_api_client: TestClient,
+    api_test_engine,
+) -> None:
+    filename = f"stage5-test-{uuid4().hex}.pdf"
+    response = authenticated_api_client.post(
+        "/documents/upload",
+        files={"file": (filename, b"not a valid PDF", "application/pdf")},
+    )
+
+    assert response.status_code == 400
+    with Session(api_test_engine) as session:
+        assert session.scalar(
+            select(DocumentModel.id).where(DocumentModel.name == filename)
+        ) is None
+        owner_id = authenticated_api_client.get("/auth/me").json()["id"]
+        assert session.scalar(
+            select(ProcessingJobModel.id)
+            .join(VersionModel)
+            .join(DocumentModel)
+            .where(DocumentModel.owner_id == owner_id)
+        ) is None
+
+
+def test_job_insert_failure_rolls_back_upload_records_and_managed_copy(
+    authenticated_api_client: TestClient,
+    api_test_engine,
+) -> None:
+    from document_agent import api
+
+    filename = _upload_name()
+
+    def reject_processing_job(session, flush_context, instances) -> None:
+        if any(isinstance(item, ProcessingJobModel) for item in session.new):
+            raise SQLAlchemyError("forced processing-job insert failure")
+
+    event.listen(Session, "before_flush", reject_processing_job)
+    try:
+        response = authenticated_api_client.post(
+            "/documents/upload",
+            files={"file": (filename, b"transactional upload", "text/plain")},
+        )
+    finally:
+        event.remove(Session, "before_flush", reject_processing_job)
+
+    assert response.status_code == 503
+    with Session(api_test_engine) as session:
+        assert session.scalar(
+            select(DocumentModel.id).where(DocumentModel.name == filename)
+        ) is None
+        assert session.scalar(
+            select(VersionModel.id).join(DocumentModel).where(
+                DocumentModel.name == filename
+            )
+        ) is None
+        assert session.scalar(
+            select(ProcessingJobModel.id)
+            .join(VersionModel)
+            .join(DocumentModel)
+            .where(DocumentModel.name == filename)
+        ) is None
+    assert list(api.STORAGE_DIR.iterdir()) == []
+
+    retry_response = authenticated_api_client.post(
+        "/documents/upload",
+        files={"file": (filename, b"transactional upload", "text/plain")},
+    )
+    assert retry_response.status_code == 201
+    assert retry_response.json()["document"]["owner_document_number"] == 1
+
+
+def test_worker_claims_and_processes_job_created_by_upload(
+    authenticated_api_client: TestClient,
+    api_test_engine,
+) -> None:
+    from document_agent import api
+    from document_agent.worker import claim_pending_job, process_claimed_job
+
+    response = authenticated_api_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                _upload_name(),
+                b"Process this uploaded document.",
+                "text/plain",
+            )
+        },
+    )
+    assert response.status_code == 201
+    document_id = response.json()["document"]["id"]
+    with Session(api_test_engine) as session:
+        version = session.scalar(
+            select(VersionModel).where(
+                VersionModel.document_id == document_id
+            )
+        )
+        assert version is not None
+        version_id = version.id
+
+    claim = claim_pending_job()
+    assert claim is not None
+    assert claim.version_id == version_id
+    assert process_claimed_job(claim, storage_dir=api.STORAGE_DIR)
+
+    with Session(api_test_engine) as session:
+        job = session.scalar(
+            select(ProcessingJobModel).where(
+                ProcessingJobModel.version_id == version_id
+            )
+        )
+        page = session.scalar(
+            select(ExtractedPageModel).where(
+                ExtractedPageModel.version_id == version_id
+            )
+        )
+        assert job is not None
+        assert job.status == "completed"
+        assert page is not None
+        assert page.extracted_text == "Process this uploaded document."
+
+
+@pytest.mark.parametrize(
+    ("database_status", "expected_status"),
+    [
+        ("pending", "pending"),
+        ("processing", "running"),
+        ("completed", "completed"),
+        ("failed", "failed"),
+    ],
+)
+def test_processing_status_endpoint_represents_job_states_safely(
+    authenticated_api_client: TestClient,
+    api_test_engine,
+    database_status: str,
+    expected_status: str,
+) -> None:
+    response = authenticated_api_client.post(
+        "/documents/upload",
+        files={"file": (_upload_name(), b"processing status", "text/plain")},
+    )
+    assert response.status_code == 201
+    document_id = response.json()["document"]["id"]
+
+    with Session(api_test_engine) as session:
+        version = session.scalar(
+            select(VersionModel).where(VersionModel.document_id == document_id)
+        )
+        assert version is not None
+        job = session.scalar(
+            select(ProcessingJobModel).where(
+                ProcessingJobModel.version_id == version.id
+            )
+        )
+        assert job is not None
+        job.status = database_status
+        job.attempt_count = 2
+        job.started_at = datetime.now(timezone.utc)
+        if database_status == "processing":
+            job.claim_token = "must-not-be-returned"
+            job.lease_expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+        elif database_status in {"completed", "failed"}:
+            job.completed_at = datetime.now(timezone.utc)
+        if database_status == "failed":
+            job.error_summary = "private path and sensitive internal details"
+        session.commit()
+
+    status_response = authenticated_api_client.get(
+        f"/documents/{document_id}/processing-status"
+    )
+
+    assert status_response.status_code == 200
+    payload = status_response.json()
+    assert payload["status"] == expected_status
+    assert payload["attempt_count"] == 2
+    assert payload["created_at"] is not None
+    assert "claim_token" not in payload
+    assert "storage_path" not in payload
+    if database_status == "failed":
+        assert payload["error_summary"] == (
+            "Processing failed after the configured retry limit."
+        )
+        assert "private path" not in status_response.text
+    else:
+        assert payload["error_summary"] is None
+
+
+def test_extracted_pages_endpoint_is_paginated_and_sanitizes_page_errors(
+    authenticated_api_client: TestClient,
+    api_test_engine,
+) -> None:
+    response = authenticated_api_client.post(
+        "/documents/upload",
+        files={"file": (_upload_name(), b"page data", "text/plain")},
+    )
+    assert response.status_code == 201
+    document_id = response.json()["document"]["id"]
+
+    with Session(api_test_engine) as session:
+        version = session.scalar(
+            select(VersionModel).where(VersionModel.document_id == document_id)
+        )
+        assert version is not None
+        session.add_all(
+            [
+                ExtractedPageModel(
+                    version_id=version.id,
+                    page_number=1,
+                    extracted_text="First page content",
+                    status="extracted",
+                ),
+                ExtractedPageModel(
+                    version_id=version.id,
+                    page_number=2,
+                    extracted_text=None,
+                    status="unreadable",
+                    error_description="private path and claim token",
+                ),
+                ExtractedPageModel(
+                    version_id=version.id,
+                    page_number=3,
+                    extracted_text="Third page content",
+                    status="ocr_extracted",
+                ),
+            ]
+        )
+        session.commit()
+
+    page_response = authenticated_api_client.get(
+        f"/documents/{document_id}/pages",
+        params={"limit": 2, "offset": 1},
+    )
+
+    assert page_response.status_code == 200
+    payload = page_response.json()
+    assert payload["total"] == 3
+    assert payload["limit"] == 2
+    assert payload["offset"] == 1
+    assert [page["page_number"] for page in payload["pages"]] == [2, 3]
+    assert payload["pages"][0]["status"] == "unreadable"
+    assert payload["pages"][0]["error_summary"] == (
+        "This page could not be extracted; it may be blank, scanned, or unreadable."
+    )
+    assert payload["pages"][1]["extracted_text"] == "Third page content"
+    assert "private path" not in page_response.text
+    assert "claim_token" not in page_response.text
+    assert "access_token" not in page_response.text
+    assert "storage_path" not in page_response.text
+    assert (
+        authenticated_api_client.get(
+            f"/documents/{document_id}/pages",
+            params={"limit": 101},
+        ).status_code
+        == 422
+    )
+
+
+def test_processing_endpoints_enforce_auth_and_handle_missing_jobs_safely(
+    api_client: TestClient,
+    api_test_engine,
+) -> None:
+    account = _create_account(api_client)
+    upload = api_client.post(
+        "/documents/upload",
+        files={"file": (_upload_name(), b"legacy owned content", "text/plain")},
+    )
+    assert upload.status_code == 201
+    document_id = upload.json()["document"]["id"]
+
+    with Session(api_test_engine) as session:
+        version = session.scalar(
+            select(VersionModel).where(VersionModel.document_id == document_id)
+        )
+        assert version is not None
+        job = session.scalar(
+            select(ProcessingJobModel).where(
+                ProcessingJobModel.version_id == version.id
+            )
+        )
+        assert job is not None
+        session.delete(job)
+
+        ownerless_document = DocumentModel(
+            name=_upload_name(),
+            file_type="TXT",
+            owner_id=None,
+        )
+        session.add(ownerless_document)
+        session.flush()
+        ownerless_version = VersionModel(
+            document_id=ownerless_document.id,
+            version_number=1,
+            file_size=0,
+            storage_path=None,
+        )
+        session.add(ownerless_version)
+        session.commit()
+        ownerless_document_id = ownerless_document.id
+
+    status = api_client.get(f"/documents/{document_id}/processing-status")
+    pages = api_client.get(f"/documents/{document_id}/pages")
+    assert status.status_code == 200
+    assert status.json()["status"] == "not_queued"
+    assert status.json()["attempt_count"] == 0
+    assert status.json()["error_summary"] is None
+    assert pages.status_code == 200
+    assert pages.json()["total"] == 0
+    assert pages.json()["pages"] == []
+
+    api_client.headers["Authorization"] = f"Bearer {account['token']}"
+    assert (
+        api_client.get(
+            f"/documents/{ownerless_document_id}/processing-status"
+        ).status_code
+        == 404
+    )
+    assert api_client.get(f"/documents/{ownerless_document_id}/pages").status_code == 404
+
+    api_client.headers.pop("Authorization")
+    assert api_client.get(f"/documents/{document_id}/processing-status").status_code == 401
+    assert api_client.get(f"/documents/{document_id}/pages").status_code == 401
+
+
+def test_other_owner_cannot_retrieve_processing_status_or_pages(
+    api_client: TestClient,
+) -> None:
+    owner = _create_account(api_client)
+    upload = api_client.post(
+        "/documents/upload",
+        files={"file": (_upload_name(), b"owner scoped results", "text/plain")},
+    )
+    assert upload.status_code == 201
+    document_id = upload.json()["document"]["id"]
+
+    _create_account(api_client)
+    assert (
+        api_client.get(f"/documents/{document_id}/processing-status").status_code
+        == 404
+    )
+    assert api_client.get(f"/documents/{document_id}/pages").status_code == 404
+
+    api_client.headers["Authorization"] = f"Bearer {owner['token']}"
+    assert (
+        api_client.get(f"/documents/{document_id}/processing-status").status_code
+        == 200
+    )
+
+
+def test_upload_reader_and_managed_copy_run_without_open_db_transaction(
+    authenticated_api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from document_agent import api, importer
+    from document_agent.database import session_scope
+
+    sessions = []
+
+    def provide_test_session():
+        with session_scope() as session:
+            sessions.append(session)
+            yield session
+
+    original_read = importer._read_document
+    original_copy = importer.copy_into_storage
+
+    def read_without_transaction(path: Path, import_dir: Path):
+        assert sessions
+        assert all(not session.in_transaction() for session in sessions)
+        return original_read(path, import_dir)
+
+    def copy_without_transaction(source: Path, filename: str, storage_dir: Path):
+        assert sessions
+        assert all(not session.in_transaction() for session in sessions)
+        return original_copy(source, filename, storage_dir)
+
+    monkeypatch.setattr(importer, "_read_document", read_without_transaction)
+    monkeypatch.setattr(importer, "copy_into_storage", copy_without_transaction)
+    api.app.dependency_overrides[api.get_db_session] = provide_test_session
+    try:
+        response = authenticated_api_client.post(
+            "/documents/upload",
+            files={"file": (_upload_name(), b"transaction-free stages", "text/plain")},
+        )
+    finally:
+        api.app.dependency_overrides.pop(api.get_db_session, None)
+
+    assert response.status_code == 201
 
 
 def test_database_errors_are_reported_without_internal_details(
@@ -462,6 +985,7 @@ def test_expired_session_is_rejected(
 
 def test_two_accounts_cannot_access_each_others_documents_or_duplicates(
     api_client: TestClient,
+    api_test_engine,
 ) -> None:
     account_a = _create_account(api_client)
     content = f"same content for separate users {uuid4().hex}".encode()
@@ -485,6 +1009,26 @@ def test_two_accounts_cannot_access_each_others_documents_or_duplicates(
     document_b_id = document_b.json()["document"]["id"]
     assert document_b_id != document_a_id
 
+    with Session(api_test_engine) as session:
+        for document_id, owner_id in (
+            (document_a_id, account_a["id"]),
+            (document_b_id, account_b["id"]),
+        ):
+            version = session.scalar(
+                select(VersionModel).where(
+                    VersionModel.document_id == document_id
+                )
+            )
+            assert version is not None
+            assert version.document.owner_id == owner_id
+            jobs = session.scalars(
+                select(ProcessingJobModel).where(
+                    ProcessingJobModel.version_id == version.id
+                )
+            ).all()
+            assert len(jobs) == 1
+            assert jobs[0].status == "pending"
+
     assert get_document_by_id(document_a_id)["owner_id"] == account_a["id"]
     assert get_document_by_id(document_b_id)["owner_id"] == account_b["id"]
 
@@ -506,6 +1050,105 @@ def test_two_accounts_cannot_access_each_others_documents_or_duplicates(
     assert own_detail.status_code == 200
     assert own_detail.json()["preview"] == content.decode()
     assert "owner_id" not in own_detail.json()
+
+
+def test_document_numbers_are_sequential_and_scoped_to_each_owner(
+    api_client: TestClient,
+) -> None:
+    account_a = _create_account(api_client)
+
+    def upload(content: bytes):
+        return api_client.post(
+            "/documents/upload",
+            files={"file": (_upload_name(), content, "text/plain")},
+        )
+
+    first_a = upload(b"User A document one")
+    assert first_a.status_code == 201
+    first_a_document = first_a.json()["document"]
+    assert first_a_document["owner_document_number"] == 1
+    assert first_a.json()["message"] == "Imported as Document No. 1."
+
+    duplicate_a = api_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                _upload_name(),
+                b"User A document one",
+                "text/plain",
+            )
+        },
+    )
+    assert duplicate_a.status_code == 409
+
+    second_a = upload(b"User A document two")
+    assert second_a.status_code == 201
+    assert second_a.json()["document"]["owner_document_number"] == 2
+
+    account_b = _create_account(api_client)
+    first_b = upload(b"User A document one")
+    second_b = upload(b"User B document two")
+    assert first_b.status_code == second_b.status_code == 201
+    first_b_document = first_b.json()["document"]
+    assert first_b_document["owner_document_number"] == 1
+    assert second_b.json()["document"]["owner_document_number"] == 2
+
+    api_client.headers["Authorization"] = f"Bearer {account_a['token']}"
+    third_a = upload(b"User A document three")
+    assert third_a.status_code == 201
+    third_a_document = third_a.json()["document"]
+    assert third_a_document["owner_document_number"] == 3
+
+    user_a_documents = api_client.get("/documents").json()
+    assert [document["owner_document_number"] for document in user_a_documents] == [
+        1,
+        2,
+        3,
+    ]
+    assert len(
+        {
+            first_a_document["id"],
+            second_a.json()["document"]["id"],
+            first_b_document["id"],
+            second_b.json()["document"]["id"],
+            third_a_document["id"],
+        }
+    ) == 5
+    detail = api_client.get(f"/documents/{third_a_document['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["id"] == third_a_document["id"]
+    assert detail.json()["owner_document_number"] == 3
+
+
+def test_concurrent_distinct_uploads_get_unique_owner_document_numbers(
+    api_client: TestClient,
+) -> None:
+    account = _create_account(api_client)
+    from document_agent import api
+
+    contents = [
+        f"concurrent content {index} {uuid4().hex}".encode()
+        for index in range(2)
+    ]
+
+    def upload(content: bytes):
+        with TestClient(api.app) as concurrent_client:
+            concurrent_client.headers["Authorization"] = (
+                f"Bearer {account['token']}"
+            )
+            return concurrent_client.post(
+                "/documents/upload",
+                files={"file": (_upload_name(), content, "text/plain")},
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(upload, contents))
+
+    assert [response.status_code for response in responses] == [201, 201]
+    assert sorted(
+        response.json()["document"]["owner_document_number"]
+        for response in responses
+    ) == [1, 2]
 
 
 def test_concurrent_same_owner_duplicate_upload_returns_conflict_once(

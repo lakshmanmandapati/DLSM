@@ -82,6 +82,7 @@ class DocumentAPIClient:
         *,
         json_body: dict[str, object] | None = None,
         files: dict[str, tuple[str, bytes, str]] | None = None,
+        params: dict[str, int] | None = None,
     ) -> Any:
         headers = {}
         if self.access_token:
@@ -94,6 +95,7 @@ class DocumentAPIClient:
                     headers=headers,
                     json=json_body,
                     files=files,
+                    params=params,
                 )
         except httpx.HTTPError as error:
             raise APIClientError(
@@ -146,6 +148,25 @@ class DocumentAPIClient:
 
     def inspect_document(self, document_id: int) -> dict[str, object]:
         return self._request("GET", f"/documents/{document_id}")
+
+    def processing_status(self, document_id: int) -> dict[str, object]:
+        return self._request(
+            "GET",
+            f"/documents/{document_id}/processing-status",
+        )
+
+    def extracted_pages(
+        self,
+        document_id: int,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, object]:
+        return self._request(
+            "GET",
+            f"/documents/{document_id}/pages",
+            params={"limit": limit, "offset": offset},
+        )
 
     def upload(self, filename: str, content: bytes) -> dict[str, object]:
         media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"

@@ -188,7 +188,9 @@ def test_pdf_import_preserves_text_from_nonblank_pages(tmp_path: Path) -> None:
     assert "Third page text" in PDFReader(source, import_dir).read().content
 
 
-def test_pdf_without_selectable_text_is_skipped_for_ocr(tmp_path: Path) -> None:
+def test_pdf_without_selectable_text_is_imported_for_background_ocr(
+    tmp_path: Path,
+) -> None:
     import_dir, storage_dir, catalogue_path = _paths(tmp_path)
     source = import_dir / "scan.pdf"
     _write_pdf(source, [None, None])
@@ -200,10 +202,12 @@ def test_pdf_without_selectable_text_is_skipped_for_ocr(tmp_path: Path) -> None:
         catalogue_path=catalogue_path,
     )
 
-    assert outcome.status == "skipped"
-    assert "OCR may be required" in outcome.message
-    assert not storage_dir.exists()
-    assert len(load_documents(catalogue_path)) == 3
+    assert outcome.status == "imported"
+    assert outcome.document is not None
+    assert outcome.document["page_count"] == 2
+    assert storage_dir.is_dir()
+    assert (storage_dir / outcome.document["storage_path"]).is_file()
+    assert len(load_documents(catalogue_path)) == 4
 
 
 def test_duplicate_content_is_skipped_and_same_name_different_content_is_kept(

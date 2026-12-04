@@ -12,6 +12,7 @@ catalogue metadata; managed document files remain in local storage.
 - Streamlit for the web interface
 - FastAPI and Uvicorn for the REST API
 - pypdf for selectable PDF text extraction
+- pypdfium2, pytesseract, and Pillow for page rendering and OCR
 - Psycopg 3, SQLAlchemy, and Alembic for PostgreSQL access and migrations
 - python-dotenv for local environment configuration
 - `unittest` for the original tests and pytest for the complete test suite
@@ -35,18 +36,23 @@ document-library/
 │   ├── json_migration.py
 │   ├── models.py
 │   ├── oop_examples.py
+│   ├── page_extractor.py
 │   ├── postgres_catalogue.py
 │   ├── psycopg_examples.py
 │   ├── readers.py
 │   ├── sqlalchemy_examples.py
 │   ├── sql_examples.sql
-│   └── stage3_examples.py
+│   ├── stage3_examples.py
+│   └── worker.py
 ├── alembic/
 │   ├── env.py
 │   └── versions/
 │       ├── 0001_initial_schema.py
 │       ├── 0002_document_description.py
-│       └── 0003_users_and_ownership.py
+│       ├── 0003_users_and_ownership.py
+│       ├── 0004_processing_jobs.py
+│       ├── 0005_processing_retry_schedule.py
+│       └── 0006_owner_document_numbers.py
 ├── frontend/
 │   └── app.py
 ├── tests/
@@ -57,6 +63,7 @@ document-library/
 │   ├── test_database_config.py
 │   ├── test_models.py
 │   ├── test_oop_examples.py
+│   ├── test_page_extractor.py
 │   ├── test_postgres.py
 │   ├── test_stage3_imports.py
 │   └── test_streamlit_app.py
@@ -97,6 +104,17 @@ dependencies with:
 ```bash
 uv sync --locked
 ```
+
+Scanned-page OCR also requires the Tesseract executable; the Python package
+does not install the system program. On macOS, install it with Homebrew:
+
+```bash
+brew install tesseract
+tesseract --version
+```
+
+Ensure `tesseract` is available on `PATH` when running the extractor. On other
+operating systems, install Tesseract using the platform's package manager.
 
 The application targets PostgreSQL 18. PostgreSQL is not installed or started
 by the Python project. On macOS with Homebrew, install and start it manually:
@@ -234,15 +252,70 @@ left unchanged. Streamlit uploads use the same import service and temporary
 staging is cleaned up automatically. The `data/` and `incoming/` directories
 are local and ignored by Git.
 
-PostgreSQL stores document ID, original name, file type, byte size, SHA-256,
-timezone-aware import timestamp, status, page count, description, collection
-relationship, and managed-file path. The copied file contents remain in
-`data/documents/`; they are not stored in PostgreSQL.
+PostgreSQL stores a globally unique internal document ID, an owner-specific
+document number, original name, file type, byte size, SHA-256, timezone-aware
+import timestamp, status, page count, description, collection relationship,
+and managed-file path. The copied file contents remain in `data/documents/`;
+they are not stored in PostgreSQL.
 
-PDF text extraction keeps text from nonblank pages. If a PDF has no selectable
-text, it is skipped with an OCR notice; OCR is not provided. Image formats are
-unsupported. The reader and importer examples do not add a production import
-pipeline to the OOP teaching module.
+The existing PDF reader keeps selectable text from nonblank pages and reports
+when no selectable text is available. Imports accept valid scanned PDFs without
+running OCR; authenticated API uploads queue them for background extraction.
+`document_agent.page_extractor` returns page-oriented results and OCRs only
+pages without usable selectable text. Image formats are unsupported. The reader
+and importer examples do not add a production import pipeline to the OOP
+teaching module.
+
+## Stage 8 Part 2 page extraction
+
+`document_agent.page_extractor.extract_document_pages()` returns one result per
+PDF page, numbered from 1. It keeps selectable text as-is and uses pypdfium2
+and pytesseract to render and OCR only pages without usable selectable text.
+TXT, Markdown, and CSV inputs use the existing readers and return one logical
+page. OCR, rendering, and unreadable-page failures are reported in the affected
+page result without stopping extraction of other pages. Tesseract must be
+installed separately as described above. The extractor itself returns results
+without writing to PostgreSQL; the worker below persists them for claimed jobs.
+
+## Stage 8 Part 3 background worker
+
+The separate PostgreSQL worker claims pending processing jobs using row locks
+and `SKIP LOCKED`, renews active leases, and recovers expired claims. It stores
+page results and completes a job in one transaction. Retry eligibility and
+bounded exponential retry delays are stored in PostgreSQL so every worker sees
+the same schedule. Configure one shared
+`DOCUMENT_PROCESSING_MAX_ATTEMPTS` value (default `3`) for all worker processes.
+Lease durations must be at least three seconds; heartbeats run every third of
+the lease duration. Each successful authenticated API upload creates its
+document, initial version, and pending processing job in one database
+transaction. The upload request does not run OCR. Owner-scoped status and page
+results are available through the API and Streamlit as described below.
+
+Run the worker continuously, process at most one available job, or stop after
+a configured number of jobs:
+
+```bash
+DOCUMENT_PROCESSING_MAX_ATTEMPTS=3 DOCUMENT_LIBRARY_ENV=development \
+  uv run python -m document_agent.worker
+DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.worker --once
+DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.worker \
+  --poll-interval 5 --max-jobs 25 --lease-seconds 300
+uv run python -m document_agent.worker --help
+```
+
+The worker uses PostgreSQL directly and does not require a separate queue
+service.
+
+## Stage 8 Part 5 processing visibility
+
+Authenticated document owners can retrieve the latest version's processing
+status with `GET /documents/{document_id}/processing-status` and its extracted
+pages with `GET /documents/{document_id}/pages?limit=50&offset=0`. Page results
+are limited to 100 per request. Documents without a processing job report
+`not_queued`; documents not owned by the authenticated account return 404.
+Error summaries are sanitized, while authorized owners can read their own
+extracted page text. The Streamlit inspection view shows processing state and
+paginated page results, with a manual refresh button.
 
 ## What Stage 3 adds
 
@@ -395,11 +468,17 @@ The API is defined in `document_agent/api.py` and exposes:
   bounded content preview.
 - `POST /documents/upload` to upload one file as multipart form field `file`.
 
+Authenticated document responses include a per-owner `owner_document_number`
+displayed in the interface as “Document No.” The `id` field remains the
+globally unique internal ID used by API path parameters.
+
 The API provides one SQLAlchemy session per request and passes it through the
 shared catalogue and importer. Uploads are staged in a temporary directory and
 processed through the existing safe import workflow. Duplicate content returns
 HTTP 409, unsupported formats return HTTP 415, unreadable uploads return a
-client error, and PDFs without selectable text explain that OCR may be needed.
+client error, and valid PDFs without selectable text are accepted for background
+OCR. Their upload response remains unchanged; the bounded preview explains
+that OCR may be needed.
 Pydantic response models include document and version metadata without
 internal managed-storage paths; the detail response includes preview status
 without exposing those paths. Raw database errors are not returned.

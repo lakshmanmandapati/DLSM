@@ -42,6 +42,7 @@ class DocumentRecord(TypedDict, total=False):
     collection_name: str | None
     description: str | None
     owner_id: int | None
+    owner_document_number: int | None
 
 
 class CatalogueError(ValueError):
@@ -405,6 +406,52 @@ def get_document_by_id(
         ):
             return record.copy()
     return None
+
+
+def get_processing_status(
+    document_id: int,
+    *,
+    owner_id: int,
+    session: Session | None = None,
+) -> dict[str, object] | None:
+    """Read processing status for one owned PostgreSQL document."""
+    try:
+        from document_agent.postgres_catalogue import (
+            get_processing_status as read_status,
+        )
+
+        return read_status(document_id, owner_id=owner_id, session=session)
+    except (DatabaseConfigurationError, PostgresCatalogueError) as error:
+        raise CatalogueError(
+            f"Could not retrieve document processing status: {error}"
+        ) from error
+
+
+def get_extracted_pages(
+    document_id: int,
+    *,
+    owner_id: int,
+    limit: int,
+    offset: int,
+    session: Session | None = None,
+) -> dict[str, object] | None:
+    """Read a bounded page of extracted results for one owned document."""
+    try:
+        from document_agent.postgres_catalogue import (
+            get_extracted_pages as read_pages,
+        )
+
+        return read_pages(
+            document_id,
+            owner_id=owner_id,
+            limit=limit,
+            offset=offset,
+            session=session,
+        )
+    except (DatabaseConfigurationError, PostgresCatalogueError) as error:
+        raise CatalogueError(
+            f"Could not retrieve document extracted pages: {error}"
+        ) from error
 
 
 def update_document(document_id: int, **changes: object) -> DocumentRecord | None:

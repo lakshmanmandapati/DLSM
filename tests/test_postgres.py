@@ -3,8 +3,12 @@
 import hashlib
 import json
 import os
+import secrets
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier, Event
 from typing import Iterator
 from uuid import uuid4
 
@@ -13,7 +17,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, or_, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from unittest.mock import patch
@@ -36,6 +40,8 @@ from document_agent.database import (
 from document_agent.db_models import (
     CollectionModel,
     DocumentModel,
+    ExtractedPageModel,
+    ProcessingJobModel,
     UserModel,
     UserSessionModel,
     VersionModel,
@@ -61,6 +67,19 @@ from document_agent.sqlalchemy_examples import (
     insert_document as orm_insert_document,
     lookup_document,
     update_document_name as orm_update_document_name,
+)
+from document_agent.page_extractor import PageExtractionResult
+from document_agent.worker import (
+    ClaimedJob,
+    RecoveryResult,
+    claim_pending_job,
+    complete_job,
+    handle_processing_failure,
+    process_claimed_job,
+    persist_page_results,
+    recover_expired_jobs,
+    renew_job_lease,
+    run_worker,
 )
 
 
@@ -124,6 +143,19 @@ def remove_test_records(db_engine) -> Iterator[None]:
             or_(
                 DocumentModel.name.like("stage4-test-%"),
                 DocumentModel.owner_id.in_(user_ids),
+            )
+        )
+        version_ids = select(VersionModel.id).where(
+            VersionModel.document_id.in_(document_ids)
+        )
+        session.execute(
+            delete(ExtractedPageModel).where(
+                ExtractedPageModel.version_id.in_(version_ids)
+            )
+        )
+        session.execute(
+            delete(ProcessingJobModel).where(
+                ProcessingJobModel.version_id.in_(version_ids)
             )
         )
         session.execute(
@@ -190,6 +222,63 @@ def test_catalogue_crud_and_collection_version_relationships() -> None:
     assert list_versions(document["id"])[0]["id"] == version["id"]
     assert delete_document(document["id"])
     assert list_versions(document["id"]) == []
+
+
+def test_owned_additional_version_is_queued_but_ownerless_version_is_not(
+    db_engine,
+) -> None:
+    with Session(db_engine) as session:
+        owner = UserModel(
+            username=f"stage7-test-{uuid4().hex}",
+            password_hash="argon2id-test-hash",
+        )
+        session.add(owner)
+        session.flush()
+        owned_document = DocumentModel(
+            name=_unique_name("stage8-owned-version"),
+            file_type="TXT",
+            owner_id=owner.id,
+        )
+        legacy_document = DocumentModel(
+            name=_unique_name("stage8-ownerless-version"),
+            file_type="TXT",
+        )
+        session.add_all((owned_document, legacy_document))
+        session.commit()
+        owned_document_id = owned_document.id
+        legacy_document_id = legacy_document.id
+        owner_id = owner.id
+
+    owned_version = add_version(
+        owned_document_id,
+        file_size=10,
+        sha256=hashlib.sha256(b"owned version").hexdigest(),
+        page_count=1,
+        storage_path=f"{uuid4().hex}.txt",
+    )
+    legacy_version = add_version(
+        legacy_document_id,
+        file_size=12,
+        sha256=hashlib.sha256(b"legacy version").hexdigest(),
+        page_count=1,
+        storage_path=f"{uuid4().hex}.txt",
+    )
+
+    with Session(db_engine) as session:
+        job = session.scalar(
+            select(ProcessingJobModel).where(
+                ProcessingJobModel.version_id == owned_version["id"]
+            )
+        )
+        legacy_job = session.scalar(
+            select(ProcessingJobModel.id).where(
+                ProcessingJobModel.version_id == legacy_version["id"]
+            )
+        )
+        assert job is not None
+        assert job.status == "pending"
+        assert job.version.document.owner.id == owner_id
+        assert legacy_job is None
 
 
 def test_database_constraints_reject_invalid_values() -> None:
@@ -549,7 +638,7 @@ def test_stage7_downgrade_refuses_to_lose_ownership_or_duplicate_hashes(
 
     with db_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0003_users_ownership"
+            "0006_owner_document_numbers"
         )
     with Session(db_engine) as session:
         users = [session.get(UserModel, user_id) for user_id in user_ids]
@@ -580,6 +669,438 @@ def test_stage7_downgrade_refuses_to_lose_ownership_or_duplicate_hashes(
                 UserSessionModel.user_id == user_ids[1]
             )
         ) is not None
+
+
+def test_processing_job_and_pages_reference_version_and_owner(db_engine) -> None:
+    with Session(db_engine) as session:
+        owner = UserModel(
+            username=f"stage7-test-{uuid4().hex}",
+            password_hash="argon2id-test-hash",
+        )
+        session.add(owner)
+        session.flush()
+        document = DocumentModel(
+            name=_unique_name("stage8-processing"),
+            file_type="PDF",
+            file_size=100,
+            storage_path=f"stage8-{uuid4().hex}.pdf",
+            owner_id=owner.id,
+        )
+        session.add(document)
+        session.flush()
+        version = VersionModel(
+            document_id=document.id,
+            version_number=1,
+            file_size=document.file_size,
+            storage_path=document.storage_path,
+        )
+        session.add(version)
+        session.flush()
+        job = ProcessingJobModel(version_id=version.id)
+        pages = [
+            ExtractedPageModel(
+                version_id=version.id,
+                page_number=1,
+                extracted_text="Selectable page text.",
+                status="extracted",
+            ),
+            ExtractedPageModel(
+                version_id=version.id,
+                page_number=2,
+                extracted_text="OCR page text.",
+                status="ocr_extracted",
+            ),
+        ]
+        session.add_all([job, *pages])
+        session.commit()
+        job_id = job.id
+        version_id = version.id
+        owner_id = owner.id
+
+    with Session(db_engine) as session:
+        stored_job = session.get(ProcessingJobModel, job_id)
+        assert stored_job is not None
+        assert stored_job.status == "pending"
+        assert stored_job.attempt_count == 0
+        assert stored_job.created_at.tzinfo is not None
+        assert stored_job.updated_at.tzinfo is not None
+        assert stored_job.version.id == version_id
+        assert stored_job.version.document.owner.id == owner_id
+        assert not hasattr(stored_job, "owner_id")
+
+        stored_pages = session.scalars(
+            select(ExtractedPageModel)
+            .where(ExtractedPageModel.version_id == version_id)
+            .order_by(ExtractedPageModel.page_number)
+        ).all()
+        assert [page.page_number for page in stored_pages] == [1, 2]
+        assert [page.status for page in stored_pages] == [
+            "extracted",
+            "ocr_extracted",
+        ]
+        assert [page.extracted_text for page in stored_pages] == [
+            "Selectable page text.",
+            "OCR page text.",
+        ]
+
+
+def test_processing_job_rejects_duplicate_version(db_engine) -> None:
+    with Session(db_engine) as session:
+        owner = UserModel(
+            username=f"stage7-test-{uuid4().hex}",
+            password_hash="argon2id-test-hash",
+        )
+        session.add(owner)
+        session.flush()
+        document = DocumentModel(
+            name=_unique_name("stage8-duplicate-job"),
+            file_type="TXT",
+            storage_path=f"stage8-{uuid4().hex}.txt",
+            owner_id=owner.id,
+        )
+        session.add(document)
+        session.flush()
+        version = VersionModel(
+            document_id=document.id,
+            version_number=1,
+            file_size=0,
+            storage_path=document.storage_path,
+        )
+        session.add(version)
+        session.flush()
+        session.add(ProcessingJobModel(version_id=version.id))
+        session.commit()
+
+        session.add(ProcessingJobModel(version_id=version.id))
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()
+
+        jobs = session.scalars(
+            select(ProcessingJobModel).where(
+                ProcessingJobModel.version_id == version.id
+            )
+        ).all()
+        assert len(jobs) == 1
+
+
+def test_extracted_pages_reject_duplicate_page_but_allow_multiple_pages(
+    db_engine,
+) -> None:
+    with Session(db_engine) as session:
+        owner = UserModel(
+            username=f"stage7-test-{uuid4().hex}",
+            password_hash="argon2id-test-hash",
+        )
+        session.add(owner)
+        session.flush()
+        document = DocumentModel(
+            name=_unique_name("stage8-pages"),
+            file_type="PDF",
+            storage_path=f"stage8-{uuid4().hex}.pdf",
+            owner_id=owner.id,
+        )
+        session.add(document)
+        session.flush()
+        version = VersionModel(
+            document_id=document.id,
+            version_number=1,
+            file_size=0,
+            storage_path=document.storage_path,
+        )
+        session.add(version)
+        session.flush()
+        version_id = version.id
+        session.add_all(
+            (
+                ExtractedPageModel(
+                    version_id=version_id,
+                    page_number=1,
+                    extracted_text="Page one.",
+                    status="extracted",
+                ),
+                ExtractedPageModel(
+                    version_id=version_id,
+                    page_number=2,
+                    extracted_text=None,
+                    status="unreadable",
+                    error_description="No usable text.",
+                ),
+            )
+        )
+        session.commit()
+
+        session.add(
+            ExtractedPageModel(
+                version_id=version_id,
+                page_number=1,
+                extracted_text="Duplicate page.",
+                status="extracted",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()
+
+        pages = session.scalars(
+            select(ExtractedPageModel)
+            .where(ExtractedPageModel.version_id == version_id)
+            .order_by(ExtractedPageModel.page_number)
+        ).all()
+        assert len(pages) == 2
+        assert pages[1].status == "unreadable"
+        assert pages[1].error_description == "No usable text."
+
+
+def test_processing_migration_preserves_existing_versions_without_enqueuing(
+    db_engine,
+) -> None:
+    _migrate(db_engine, command.downgrade, "0003_users_ownership")
+
+    with Session(db_engine) as session:
+        owner = UserModel(
+            username=f"stage7-test-{uuid4().hex}",
+            password_hash="argon2id-test-hash",
+        )
+        session.add(owner)
+        session.flush()
+        document_name = _unique_name("stage8-existing")
+        document_hash = hashlib.sha256(b"existing version").hexdigest()
+        storage_path = f"existing-{uuid4().hex}.pdf"
+        document_id = session.execute(
+            text(
+                """
+                INSERT INTO documents
+                    (name, file_type, file_size, sha256, storage_path, owner_id)
+                VALUES (:name, 'PDF', 55, :sha256, :storage_path, :owner_id)
+                RETURNING id
+                """
+            ),
+            {
+                "name": document_name,
+                "sha256": document_hash,
+                "storage_path": storage_path,
+                "owner_id": owner.id,
+            },
+        ).scalar_one()
+        version = VersionModel(
+            document_id=document_id,
+            version_number=1,
+            file_size=55,
+            sha256=document_hash,
+            storage_path=storage_path,
+        )
+        session.add(version)
+        session.commit()
+        owner_id = owner.id
+        version_id = version.id
+
+    _migrate(db_engine, command.upgrade, "head")
+
+    with Session(db_engine) as session:
+        document = session.get(DocumentModel, document_id)
+        version = session.get(VersionModel, version_id)
+        assert document is not None
+        assert version is not None
+        assert document.owner_id == owner_id
+        assert document.owner_document_number == 1
+        assert version.document_id == document_id
+        assert version.storage_path == storage_path
+        assert session.scalar(
+            select(ProcessingJobModel.id).where(
+                ProcessingJobModel.version_id == version_id
+            )
+        ) is None
+
+
+def test_owner_document_number_migration_backfills_by_owner_and_preserves_ids(
+    db_engine,
+) -> None:
+    _migrate(db_engine, command.downgrade, "0005_processing_retry_schedule")
+    try:
+        with db_engine.begin() as connection:
+            owner_a_id = connection.execute(
+                text(
+                    "INSERT INTO users (username, password_hash) "
+                    "VALUES (:username, :password_hash) RETURNING id"
+                ),
+                {
+                    "username": f"stage7-test-{uuid4().hex}",
+                    "password_hash": "argon2id-test-hash",
+                },
+            ).scalar_one()
+            owner_b_id = connection.execute(
+                text(
+                    "INSERT INTO users (username, password_hash) "
+                    "VALUES (:username, :password_hash) RETURNING id"
+                ),
+                {
+                    "username": f"stage7-test-{uuid4().hex}",
+                    "password_hash": "argon2id-test-hash",
+                },
+            ).scalar_one()
+
+            existing_documents = []
+            for name, owner_id in (
+                (_unique_name("number-a1"), owner_a_id),
+                (_unique_name("number-b1"), owner_b_id),
+                (_unique_name("number-a2"), owner_a_id),
+                (_unique_name("number-ownerless"), None),
+                (_unique_name("number-a3"), owner_a_id),
+            ):
+                document_id = connection.execute(
+                    text(
+                        "INSERT INTO documents (name, file_type, owner_id) "
+                        "VALUES (:name, 'TXT', :owner_id) RETURNING id"
+                    ),
+                    {"name": name, "owner_id": owner_id},
+                ).scalar_one()
+                existing_documents.append((document_id, owner_id))
+
+        _migrate(db_engine, command.upgrade, "head")
+
+        with Session(db_engine) as session:
+            migrated = {
+                document.id: (document.owner_id, document.owner_document_number)
+                for document in session.scalars(
+                    select(DocumentModel).where(
+                        DocumentModel.id.in_(
+                            document_id for document_id, _ in existing_documents
+                        )
+                    )
+                )
+            }
+
+        assert set(migrated) == {
+            document_id for document_id, _ in existing_documents
+        }
+        assert migrated == {
+            existing_documents[0][0]: (owner_a_id, 1),
+            existing_documents[1][0]: (owner_b_id, 1),
+            existing_documents[2][0]: (owner_a_id, 2),
+            existing_documents[3][0]: (None, None),
+            existing_documents[4][0]: (owner_a_id, 3),
+        }
+    finally:
+        _migrate(db_engine, command.upgrade, "head")
+
+
+def test_processing_migration_downgrade_refuses_to_drop_job_or_page_data(
+    db_engine,
+) -> None:
+    with Session(db_engine) as session:
+        owner = UserModel(
+            username=f"stage7-test-{uuid4().hex}",
+            password_hash="argon2id-test-hash",
+        )
+        session.add(owner)
+        session.flush()
+        document = DocumentModel(
+            name=_unique_name("stage8-downgrade"),
+            file_type="PDF",
+            storage_path=f"stage8-{uuid4().hex}.pdf",
+            owner_id=owner.id,
+        )
+        session.add(document)
+        session.flush()
+        version = VersionModel(
+            document_id=document.id,
+            version_number=1,
+            file_size=0,
+            storage_path=document.storage_path,
+        )
+        session.add(version)
+        session.flush()
+        job = ProcessingJobModel(version_id=version.id)
+        page = ExtractedPageModel(
+            version_id=version.id,
+            page_number=1,
+            extracted_text="Preserve me.",
+            status="extracted",
+        )
+        session.add_all((job, page))
+        session.commit()
+        version_id = version.id
+        job_id = job.id
+        page_id = page.id
+
+    with pytest.raises(RuntimeError, match="Cannot downgrade Stage 8"):
+        _migrate(db_engine, command.downgrade, "0003_users_ownership")
+
+    with db_engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0006_owner_document_numbers"
+        )
+    with Session(db_engine) as session:
+        assert session.get(ProcessingJobModel, job_id) is not None
+        assert session.get(ExtractedPageModel, page_id).extracted_text == "Preserve me."
+        assert session.get(VersionModel, version_id) is not None
+
+
+def test_retry_schedule_migration_downgrade_preserves_scheduled_retries(
+    db_engine,
+) -> None:
+    _migrate(db_engine, command.downgrade, "0004_processing_jobs")
+    _migrate(db_engine, command.upgrade, "head")
+    with Session(db_engine) as session:
+        owner = UserModel(
+            username=f"stage7-test-{uuid4().hex}",
+            password_hash="argon2id-test-hash",
+        )
+        session.add(owner)
+        session.flush()
+        document = DocumentModel(
+            name=_unique_name("stage8-retry-migration"),
+            file_type="TXT",
+            storage_path=f"stage8-{uuid4().hex}.txt",
+            owner_id=owner.id,
+        )
+        session.add(document)
+        session.flush()
+        version = VersionModel(
+            document_id=document.id,
+            version_number=1,
+            file_size=0,
+            storage_path=document.storage_path,
+        )
+        session.add(version)
+        session.flush()
+        job = ProcessingJobModel(
+            version_id=version.id,
+            next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+        session.add(job)
+        session.commit()
+        job_id = job.id
+
+    with pytest.raises(RuntimeError, match="Cannot downgrade processing retry"):
+        _migrate(db_engine, command.downgrade, "0004_processing_jobs")
+
+    with db_engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0006_owner_document_numbers"
+        )
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        assert job.next_attempt_at is not None
+        job.next_attempt_at = None
+        session.commit()
+
+    _migrate(db_engine, command.downgrade, "0004_processing_jobs")
+    with db_engine.connect() as connection:
+        assert connection.scalar(
+            text(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'processing_jobs'
+                      AND column_name = 'next_attempt_at'
+                )
+                """
+            )
+        ) is False
+    _migrate(db_engine, command.upgrade, "head")
 
 
 def test_cli_catalogue_inspection_uses_test_postgresql(
@@ -626,6 +1147,8 @@ def test_streamlit_inspection_uses_test_postgresql(
     with TestClient(api.app) as client:
         class InProcessAPIClient:
             uploaded_document_id: int | None = None
+            uploaded_document_number: int | None = None
+            inspected_document_ids: list[int] = []
 
             def __init__(self, access_token: str | None = None, **kwargs) -> None:
                 self.access_token = access_token
@@ -668,7 +1191,27 @@ def test_streamlit_inspection_uses_test_postgresql(
                 return self._request("GET", "/documents")
 
             def inspect_document(self, document_id: int):
+                type(self).inspected_document_ids.append(document_id)
                 return self._request("GET", f"/documents/{document_id}")
+
+            def processing_status(self, document_id: int):
+                return self._request(
+                    "GET",
+                    f"/documents/{document_id}/processing-status",
+                )
+
+            def extracted_pages(
+                self,
+                document_id: int,
+                *,
+                limit: int = 50,
+                offset: int = 0,
+            ):
+                return self._request(
+                    "GET",
+                    f"/documents/{document_id}/pages",
+                    params={"limit": limit, "offset": offset},
+                )
 
             def upload(self, filename: str, content: bytes):
                 result = self._request(
@@ -677,6 +1220,9 @@ def test_streamlit_inspection_uses_test_postgresql(
                     files={"file": (filename, content, "text/plain")},
                 )
                 type(self).uploaded_document_id = result["document"]["id"]
+                type(self).uploaded_document_number = result["document"][
+                    "owner_document_number"
+                ]
                 return result
 
         name = f"{_unique_name('streamlit')}.txt"
@@ -708,8 +1254,9 @@ def test_streamlit_inspection_uses_test_postgresql(
             app.sidebar.radio[0].set_value("Inspect Document")
             app.run()
             assert InProcessAPIClient.uploaded_document_id is not None
+            assert InProcessAPIClient.uploaded_document_number is not None
             app.number_input[0].set_value(
-                InProcessAPIClient.uploaded_document_id
+                InProcessAPIClient.uploaded_document_number
             )
             next(
                 button
@@ -719,8 +1266,794 @@ def test_streamlit_inspection_uses_test_postgresql(
             app.run()
 
             assert app.subheader[0].value == name
+            assert InProcessAPIClient.inspected_document_ids == [
+                InProcessAPIClient.uploaded_document_id
+            ]
             assert any(
                 "Database-backed Streamlit preview" in item.value
                 for item in app.text
             )
             assert not app.exception
+
+
+def _create_worker_job(
+    db_engine,
+    *,
+    storage_path: str,
+) -> tuple[int, int, int]:
+    with Session(db_engine) as session:
+        owner = UserModel(
+            username=f"stage7-test-{uuid4().hex}",
+            password_hash="argon2id-test-hash",
+        )
+        session.add(owner)
+        session.flush()
+        extension = Path(storage_path).suffix.lower()
+        file_type = {
+            ".csv": "CSV",
+            ".md": "MD",
+            ".pdf": "PDF",
+            ".txt": "TXT",
+        }[extension]
+        document = DocumentModel(
+            name=_unique_name("worker"),
+            file_type=file_type,
+            storage_path=storage_path,
+            owner_id=owner.id,
+        )
+        session.add(document)
+        session.flush()
+        version = VersionModel(
+            document_id=document.id,
+            version_number=1,
+            file_size=0,
+            storage_path=storage_path,
+        )
+        session.add(version)
+        session.flush()
+        job = ProcessingJobModel(version_id=version.id)
+        session.add(job)
+        session.commit()
+        return job.id, version.id, owner.id
+
+
+def test_worker_claim_increments_attempt_and_resolves_document_owner(db_engine) -> None:
+    job_id, version_id, owner_id = _create_worker_job(
+        db_engine,
+        storage_path=f"{uuid4().hex}.txt",
+    )
+
+    claim = claim_pending_job(lease_duration=timedelta(minutes=2))
+
+    assert claim is not None
+    assert claim.job_id == job_id
+    assert claim.version_id == version_id
+    assert claim.owner_id == owner_id
+    assert claim.attempt_count == 1
+    assert claim.claim_token
+    assert len(claim.claim_token) <= 64
+    assert claim.claim_token not in repr(claim)
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        assert job.status == "processing"
+        assert job.attempt_count == 1
+        assert job.claim_token == claim.claim_token
+        assert job.lease_expires_at is not None
+
+
+def test_worker_processes_valid_managed_text_file(
+    db_engine,
+    tmp_path: Path,
+) -> None:
+    storage_dir = tmp_path / "managed"
+    storage_dir.mkdir()
+    filename = f"{uuid4().hex}.txt"
+    source = storage_dir / filename
+    source.write_text("Background worker extracted this.", encoding="utf-8")
+    job_id, version_id, _ = _create_worker_job(db_engine, storage_path=filename)
+    claim = claim_pending_job()
+    assert claim is not None
+
+    assert process_claimed_job(claim, storage_dir=storage_dir)
+
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        pages = session.scalars(
+            select(ExtractedPageModel).where(
+                ExtractedPageModel.version_id == version_id
+            )
+        ).all()
+        assert job is not None
+        assert job.status == "completed"
+        assert len(pages) == 1
+        assert pages[0].page_number == 1
+        assert pages[0].status == "extracted"
+        assert pages[0].extracted_text == "Background worker extracted this."
+
+
+def test_slow_extraction_renews_lease_and_completes(
+    db_engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import document_agent.worker as worker_module
+
+    storage_dir = tmp_path / "managed"
+    storage_dir.mkdir()
+    filename = f"{uuid4().hex}.txt"
+    (storage_dir / filename).write_text("slow extraction", encoding="utf-8")
+    job_id, _, _ = _create_worker_job(db_engine, storage_path=filename)
+    lease_duration = timedelta(seconds=3)
+    claim = claim_pending_job(lease_duration=lease_duration)
+    assert claim is not None
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        initial_expiry = job.lease_expires_at
+        assert initial_expiry is not None
+
+    renewed = Event()
+    original_renew = worker_module.renew_job_lease
+
+    renewed_expiry = []
+
+    def renew_and_signal(*args, **kwargs):
+        did_renew = original_renew(*args, **kwargs)
+        if did_renew:
+            with Session(db_engine) as session:
+                job = session.get(ProcessingJobModel, job_id)
+                assert job is not None
+                assert job.lease_expires_at is not None
+                renewed_expiry.append(job.lease_expires_at)
+            renewed.set()
+        return did_renew
+
+    monkeypatch.setattr(worker_module, "renew_job_lease", renew_and_signal)
+
+    def slow_extractor(path: Path, *, import_dir: Path):
+        assert path == storage_dir / filename
+        assert import_dir == storage_dir
+        assert renewed.wait(timeout=6), "heartbeat did not renew the lease"
+        return [PageExtractionResult(1, "Extracted.", "extracted")]
+
+    assert process_claimed_job(
+        claim,
+        storage_dir=storage_dir,
+        lease_duration=lease_duration,
+        extractor=slow_extractor,
+    )
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        assert job.status == "completed"
+        assert job.lease_expires_at is None
+        assert job.completed_at is not None
+    assert renewed_expiry
+    assert renewed_expiry[0] > initial_expiry
+
+
+def test_two_workers_claim_distinct_jobs_concurrently(db_engine) -> None:
+    job_ids = {
+        _create_worker_job(
+            db_engine,
+            storage_path=f"{uuid4().hex}.txt",
+        )[0]
+        for _ in range(2)
+    }
+    start_claiming = Barrier(2)
+
+    def claim_after_barrier():
+        start_claiming.wait(timeout=10)
+        return claim_pending_job()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        claims = list(workers.map(lambda _: claim_after_barrier(), range(2)))
+
+    claimed_ids = {claim.job_id for claim in claims if claim is not None}
+    assert len(claimed_ids) == 2
+    assert claimed_ids == job_ids
+    assert len({claim.claim_token for claim in claims if claim is not None}) == 2
+
+
+def test_claim_skips_locked_job_then_claims_it_after_release(db_engine) -> None:
+    job_ids = [
+        _create_worker_job(
+            db_engine,
+            storage_path=f"{uuid4().hex}.txt",
+        )[0]
+        for _ in range(2)
+    ]
+    session_a = Session(db_engine)
+    try:
+        locked_job_id = session_a.scalar(
+            select(ProcessingJobModel.id)
+            .where(ProcessingJobModel.id.in_(job_ids))
+            .order_by(ProcessingJobModel.created_at, ProcessingJobModel.id)
+            .limit(1)
+            .with_for_update()
+        )
+        assert locked_job_id is not None
+        session_b_claim = claim_pending_job()
+        assert session_b_claim is not None
+        assert session_b_claim.job_id != locked_job_id
+        assert session_b_claim.job_id in job_ids
+    finally:
+        session_a.rollback()
+        session_a.close()
+
+    released_claim = claim_pending_job()
+    assert released_claim is not None
+    assert released_claim.job_id == locked_job_id
+
+
+def test_worker_renews_only_the_current_unexpired_claim(db_engine) -> None:
+    job_id, _, _ = _create_worker_job(
+        db_engine,
+        storage_path=f"{uuid4().hex}.txt",
+    )
+    claim = claim_pending_job()
+    assert claim is not None
+
+    assert renew_job_lease(claim, lease_duration=timedelta(minutes=10))
+    assert recover_expired_jobs() == RecoveryResult()
+    stale_claim = ClaimedJob(
+        job_id=claim.job_id,
+        version_id=claim.version_id,
+        document_id=claim.document_id,
+        owner_id=claim.owner_id,
+        storage_path=claim.storage_path,
+        claim_token="stale-claim-token",
+        attempt_count=claim.attempt_count,
+    )
+    assert not renew_job_lease(stale_claim)
+
+    expired_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        job.lease_expires_at = expired_at
+        session.commit()
+    assert not renew_job_lease(claim)
+
+
+def test_worker_recovers_expired_jobs_and_enforces_attempt_limit(
+    db_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCUMENT_PROCESSING_MAX_ATTEMPTS", "3")
+    retry_job_id, _, _ = _create_worker_job(
+        db_engine,
+        storage_path=f"retry-{uuid4().hex}.txt",
+    )
+    exhausted_job_id, _, _ = _create_worker_job(
+        db_engine,
+        storage_path=f"exhausted-{uuid4().hex}.txt",
+    )
+    expired_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    with Session(db_engine) as session:
+        retry_job = session.get(ProcessingJobModel, retry_job_id)
+        exhausted_job = session.get(ProcessingJobModel, exhausted_job_id)
+        assert retry_job is not None
+        assert exhausted_job is not None
+        for job, attempts in ((retry_job, 1), (exhausted_job, 3)):
+            job.status = "processing"
+            job.attempt_count = attempts
+            job.claim_token = secrets.token_urlsafe(24)
+            job.lease_expires_at = expired_at
+            job.started_at = expired_at - timedelta(minutes=1)
+        session.commit()
+
+    result = recover_expired_jobs()
+
+    assert result == RecoveryResult(retried=1, failed=1)
+    with Session(db_engine) as session:
+        retry_job = session.get(ProcessingJobModel, retry_job_id)
+        exhausted_job = session.get(ProcessingJobModel, exhausted_job_id)
+        assert retry_job is not None
+        assert exhausted_job is not None
+        assert retry_job.status == "pending"
+        assert retry_job.claim_token is None
+        assert retry_job.lease_expires_at is None
+        assert retry_job.next_attempt_at is not None
+        assert session.scalar(
+            select(ProcessingJobModel.next_attempt_at > func.now()).where(
+                ProcessingJobModel.id == retry_job_id
+            )
+        )
+        assert exhausted_job.status == "failed"
+        assert exhausted_job.completed_at is not None
+    assert claim_pending_job() is None
+    with Session(db_engine) as session:
+        retry_job = session.get(ProcessingJobModel, retry_job_id)
+        assert retry_job is not None
+        retry_job.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+    retry_claim = claim_pending_job()
+    assert retry_claim is not None
+    assert retry_claim.job_id == retry_job_id
+    assert retry_claim.attempt_count == 2
+    with Session(db_engine) as session:
+        retry_job = session.get(ProcessingJobModel, retry_job_id)
+        assert retry_job is not None
+        assert retry_job.next_attempt_at is None
+
+
+def test_worker_upserts_page_results_and_completes_atomically(db_engine) -> None:
+    job_id, version_id, _ = _create_worker_job(
+        db_engine,
+        storage_path=f"{uuid4().hex}.pdf",
+    )
+    claim = claim_pending_job()
+    assert claim is not None
+    initial_pages = [
+        PageExtractionResult(1, "Initial text.", "extracted"),
+        PageExtractionResult(2, None, "unreadable", "Page could not be read."),
+    ]
+    with Session(db_engine) as session:
+        assert persist_page_results(session, claim, initial_pages)
+        session.commit()
+
+    updated_pages = [
+        PageExtractionResult(1, "Updated text.", "ocr_extracted"),
+        PageExtractionResult(2, "Recovered page.", "ocr_extracted"),
+    ]
+    assert complete_job(claim, updated_pages)
+
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        pages = session.scalars(
+            select(ExtractedPageModel)
+            .where(ExtractedPageModel.version_id == version_id)
+            .order_by(ExtractedPageModel.page_number)
+        ).all()
+        assert job is not None
+        assert job.status == "completed"
+        assert job.completed_at is not None
+        assert job.claim_token is None
+        assert len(pages) == 2
+        assert [page.page_number for page in pages] == [1, 2]
+        assert [page.extracted_text for page in pages] == [
+            "Updated text.",
+            "Recovered page.",
+        ]
+        assert [page.status for page in pages] == [
+            "ocr_extracted",
+            "ocr_extracted",
+        ]
+
+
+def test_worker_completes_job_when_some_pages_are_unreadable(
+    db_engine,
+    tmp_path: Path,
+) -> None:
+    storage_dir = tmp_path / "managed"
+    storage_dir.mkdir()
+    filename = f"{uuid4().hex}.txt"
+    (storage_dir / filename).write_text("valid managed document", encoding="utf-8")
+    job_id, version_id, _ = _create_worker_job(db_engine, storage_path=filename)
+    claim = claim_pending_job()
+    assert claim is not None
+
+    def mixed_results(path: Path, *, import_dir: Path):
+        assert path == storage_dir / filename
+        assert import_dir == storage_dir
+        return [
+            PageExtractionResult(1, "Readable.", "extracted"),
+            PageExtractionResult(2, None, "unreadable", "OCR returned no text."),
+        ]
+
+    assert process_claimed_job(
+        claim,
+        storage_dir=storage_dir,
+        extractor=mixed_results,
+    )
+
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        pages = session.scalars(
+            select(ExtractedPageModel)
+            .where(ExtractedPageModel.version_id == version_id)
+            .order_by(ExtractedPageModel.page_number)
+        ).all()
+        assert job is not None
+        assert job.status == "completed"
+        assert [page.status for page in pages] == ["extracted", "unreadable"]
+
+
+def test_stale_worker_cannot_overwrite_pages_after_recovery(db_engine) -> None:
+    job_id, version_id, _ = _create_worker_job(
+        db_engine,
+        storage_path=f"{uuid4().hex}.txt",
+    )
+    stale_claim = claim_pending_job()
+    assert stale_claim is not None
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        job.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+
+    assert recover_expired_jobs().retried == 1
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        job.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+    current_claim = claim_pending_job()
+    assert current_claim is not None
+    assert current_claim.claim_token != stale_claim.claim_token
+
+    assert not complete_job(
+        stale_claim,
+        [PageExtractionResult(1, "Stale result.", "extracted")],
+    )
+    assert complete_job(
+        current_claim,
+        [PageExtractionResult(1, "Current result.", "extracted")],
+    )
+    with Session(db_engine) as session:
+        page = session.scalar(
+            select(ExtractedPageModel).where(
+                ExtractedPageModel.version_id == version_id,
+                ExtractedPageModel.page_number == 1,
+            )
+        )
+        job = session.get(ProcessingJobModel, job_id)
+        assert page is not None
+        assert page.extracted_text == "Current result."
+        assert job is not None
+        assert job.status == "completed"
+
+
+def test_stale_worker_cannot_overwrite_newer_failure(
+    db_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCUMENT_PROCESSING_MAX_ATTEMPTS", "3")
+    job_id, _, _ = _create_worker_job(
+        db_engine,
+        storage_path=f"{uuid4().hex}.txt",
+    )
+    stale_claim = claim_pending_job()
+    assert stale_claim is not None
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        job.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+
+    assert recover_expired_jobs().retried == 1
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        job.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+    current_claim = claim_pending_job()
+    assert current_claim is not None
+    assert current_claim.claim_token != stale_claim.claim_token
+    assert handle_processing_failure(current_claim, ValueError("new failure"))
+
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        current_error = job.error_summary
+        current_retry_at = job.next_attempt_at
+        assert job.status == "pending"
+        assert current_error == "Processing failed (ValueError)."
+        assert current_retry_at is not None
+
+    assert not handle_processing_failure(stale_claim, RuntimeError("stale failure"))
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        assert job.status == "pending"
+        assert job.error_summary == current_error
+        assert job.next_attempt_at == current_retry_at
+
+
+def test_page_persistence_failure_does_not_complete_job(db_engine) -> None:
+    job_id, version_id, _ = _create_worker_job(
+        db_engine,
+        storage_path=f"{uuid4().hex}.txt",
+    )
+    claim = claim_pending_job()
+    assert claim is not None
+
+    with pytest.raises(SQLAlchemyError):
+        complete_job(
+            claim,
+            [
+                PageExtractionResult(1, "First duplicate.", "extracted"),
+                PageExtractionResult(1, "Second duplicate.", "extracted"),
+            ],
+        )
+
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        pages = session.scalars(
+            select(ExtractedPageModel).where(
+                ExtractedPageModel.version_id == version_id
+            )
+        ).all()
+        assert job is not None
+        assert job.status == "processing"
+        assert job.completed_at is None
+        assert pages == []
+
+
+def test_lease_expiry_during_page_persistence_rolls_back_results(
+    db_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import document_agent.worker as worker_module
+
+    job_id, version_id, _ = _create_worker_job(
+        db_engine,
+        storage_path=f"{uuid4().hex}.txt",
+    )
+    claim = claim_pending_job()
+    assert claim is not None
+    persist_pages = worker_module.persist_page_results
+
+    def expire_after_persist(session, current_claim, pages):
+        persisted = persist_pages(session, current_claim, pages)
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        job.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.flush()
+        return persisted
+
+    monkeypatch.setattr(worker_module, "persist_page_results", expire_after_persist)
+    assert not complete_job(
+        claim,
+        [PageExtractionResult(1, "Should roll back.", "extracted")],
+    )
+
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        pages = session.scalars(
+            select(ExtractedPageModel).where(
+                ExtractedPageModel.version_id == version_id
+            )
+        ).all()
+        assert job is not None
+        assert job.status == "processing"
+        assert pages == []
+
+
+def test_heartbeat_shutdown_is_bounded_when_database_call_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import document_agent.worker as worker_module
+
+    claim = ClaimedJob(
+        job_id=1,
+        version_id=2,
+        document_id=3,
+        owner_id=4,
+        storage_path=None,
+        claim_token="claim-token",
+        attempt_count=1,
+    )
+    started = Event()
+    release = Event()
+    finished = Event()
+    monkeypatch.setattr(
+        worker_module,
+        "HEARTBEAT_SHUTDOWN_TIMEOUT_SECONDS",
+        0.02,
+    )
+
+    def stalled_renewal(*args, **kwargs):
+        started.set()
+        release.wait(timeout=5)
+        finished.set()
+        return True
+
+    monkeypatch.setattr(worker_module, "renew_job_lease", stalled_renewal)
+    with worker_module._lease_heartbeat(claim, timedelta(seconds=3)) as claim_lost:
+        assert started.wait(timeout=3)
+        shutdown_started = time.monotonic()
+    assert time.monotonic() - shutdown_started < 0.5
+    assert claim_lost.is_set()
+    release.set()
+    assert finished.wait(timeout=2)
+
+
+def test_worker_failure_retries_then_fails_without_exposing_error_text(
+    db_engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCUMENT_PROCESSING_MAX_ATTEMPTS", "2")
+    storage_dir = tmp_path / "managed"
+    storage_dir.mkdir()
+    filename = f"{uuid4().hex}.txt"
+    (storage_dir / filename).write_text("document text", encoding="utf-8")
+    job_id, _, _ = _create_worker_job(db_engine, storage_path=filename)
+
+    def broken_extractor(path: Path, *, import_dir: Path):
+        assert path == storage_dir / filename
+        assert import_dir == storage_dir
+        raise RuntimeError("sensitive extracted content")
+
+    first_claim = claim_pending_job()
+    assert first_claim is not None
+    assert not process_claimed_job(
+        first_claim,
+        storage_dir=storage_dir,
+        extractor=broken_extractor,
+    )
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        assert job.status == "pending"
+        assert job.error_summary == "Processing failed (RuntimeError)."
+        assert "sensitive extracted content" not in job.error_summary
+        assert job.next_attempt_at is not None
+        assert session.scalar(
+            select(ProcessingJobModel.next_attempt_at > func.now()).where(
+                ProcessingJobModel.id == job_id
+            )
+        )
+    assert claim_pending_job() is None
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        job.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+
+    second_claim = claim_pending_job()
+    assert second_claim is not None
+    assert second_claim.attempt_count == 2
+    assert not process_claimed_job(
+        second_claim,
+        storage_dir=storage_dir,
+        extractor=broken_extractor,
+    )
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        assert job.status == "failed"
+        assert job.completed_at is not None
+
+
+@pytest.mark.parametrize(
+    ("storage_path", "failure_type"),
+    [
+        (f"missing-{uuid4().hex}.txt", "ManagedFileMissingError"),
+        ("../outside-worker-file.txt", "UnsafeManagedPathError"),
+        (f"linked-{uuid4().hex}.txt", "UnsafeManagedPathError"),
+    ],
+)
+def test_worker_rejects_missing_traversal_and_symlink_paths(
+    db_engine,
+    tmp_path: Path,
+    storage_path: str,
+    failure_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCUMENT_PROCESSING_MAX_ATTEMPTS", "1")
+    storage_dir = tmp_path / "managed"
+    storage_dir.mkdir()
+    outside_file = tmp_path / "outside-worker-file.txt"
+    outside_file.write_text("must not be read", encoding="utf-8")
+    if storage_path.startswith("linked-"):
+        (storage_dir / storage_path).symlink_to(outside_file)
+    job_id, _, _ = _create_worker_job(db_engine, storage_path=storage_path)
+    claim = claim_pending_job()
+    assert claim is not None
+
+    assert not process_claimed_job(
+        claim,
+        storage_dir=storage_dir,
+    )
+
+    with Session(db_engine) as session:
+        job = session.get(ProcessingJobModel, job_id)
+        assert job is not None
+        assert job.status == "failed"
+        assert job.error_summary == f"Processing failed ({failure_type})."
+        assert str(outside_file) not in job.error_summary
+
+
+def test_worker_once_and_graceful_stop_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import document_agent.worker as worker_module
+
+    claim = ClaimedJob(
+        job_id=1,
+        version_id=2,
+        document_id=3,
+        owner_id=4,
+        storage_path="ignored.txt",
+        claim_token="claim-token",
+        attempt_count=1,
+    )
+    calls = {"claimed": 0, "processed": 0}
+
+    def recover(**kwargs):
+        assert not kwargs
+        return RecoveryResult()
+
+    monkeypatch.setattr(worker_module, "recover_expired_jobs", recover)
+
+    def claim_once(**kwargs):
+        assert kwargs["lease_duration"] > timedelta(0)
+        calls["claimed"] += 1
+        return claim
+
+    def process_once(claimed_job, **kwargs):
+        assert claimed_job is claim
+        assert "lease_duration" in kwargs
+        assert "max_attempts" not in kwargs
+        calls["processed"] += 1
+        return True
+
+    monkeypatch.setattr(worker_module, "claim_pending_job", claim_once)
+    monkeypatch.setattr(worker_module, "process_claimed_job", process_once)
+
+    assert run_worker(once=True) == 1
+    assert calls == {"claimed": 1, "processed": 1}
+
+    stopping = Event()
+    calls["claimed"] = 0
+
+    def stop_after_processing(claimed_job, **kwargs):
+        assert claimed_job is claim
+        assert "max_attempts" not in kwargs
+        stopping.set()
+        return True
+
+    monkeypatch.setattr(worker_module, "process_claimed_job", stop_after_processing)
+    assert run_worker(stop_event=stopping, poll_interval=0.1) == 1
+    assert calls["claimed"] == 1
+
+
+def test_worker_cli_once_passes_limits_without_polling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import document_agent.worker as worker_module
+
+    received_options: dict[str, object] = {}
+
+    def run_with_options(**kwargs):
+        received_options.update(kwargs)
+        return 0
+
+    monkeypatch.setenv("DOCUMENT_PROCESSING_MAX_ATTEMPTS", "2")
+    monkeypatch.setattr(worker_module, "run_worker", run_with_options)
+    worker_module.main(
+        [
+            "--once",
+            "--poll-interval",
+            "0.5",
+            "--lease-seconds",
+            "20",
+        ]
+    )
+
+    assert received_options["once"] is True
+    assert received_options["poll_interval"] == 0.5
+    assert received_options["lease_duration"] == timedelta(seconds=20)
+    assert "max_attempts" not in received_options
+    assert "DOCUMENT_PROCESSING_MAX_ATTEMPTS" in (
+        worker_module.build_parser().format_help()
+    )
+
+
+def test_worker_rejects_short_leases_and_invalid_shared_retry_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import document_agent.worker as worker_module
+
+    with pytest.raises(ValueError, match="at least 3 seconds"):
+        claim_pending_job(lease_duration=timedelta(seconds=2))
+    with pytest.raises(ValueError, match="at least 3 seconds"):
+        run_worker(lease_duration=timedelta(seconds=2))
+
+    monkeypatch.setenv("DOCUMENT_PROCESSING_MAX_ATTEMPTS", "0")
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        worker_module.configured_max_attempts()
+    with pytest.raises(SystemExit):
+        worker_module.main(["--lease-seconds", "2"])

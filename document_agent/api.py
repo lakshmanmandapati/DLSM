@@ -34,7 +34,9 @@ from document_agent.auth import (
 from document_agent.catalogue import (
     CatalogueError,
     DocumentRecord,
+    get_extracted_pages as read_extracted_pages,
     get_document_by_id,
+    get_processing_status as read_processing_status,
     list_documents as read_documents,
     list_versions,
 )
@@ -82,6 +84,7 @@ class LoginResponse(BaseModel):
 
 class DocumentSummary(BaseModel):
     id: int
+    owner_document_number: int
     name: str
     file_type: DocumentFileType
     file_size: int
@@ -109,6 +112,42 @@ class DocumentDetail(DocumentSummary):
     preview: str | None
     preview_message: str | None
     preview_truncated: bool
+
+
+ProcessingStatus = Literal[
+    "not_queued",
+    "pending",
+    "running",
+    "completed",
+    "failed",
+]
+
+
+class ProcessingStatusResponse(BaseModel):
+    document_id: int
+    version_number: int | None
+    status: ProcessingStatus
+    attempt_count: int
+    created_at: datetime | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    error_summary: str | None
+
+
+class ExtractedPageResponse(BaseModel):
+    page_number: int
+    extracted_text: str | None
+    status: Literal["extracted", "ocr_extracted", "unreadable"]
+    error_summary: str | None
+
+
+class ExtractedPagesResponse(BaseModel):
+    document_id: int
+    version_number: int | None
+    total: int
+    offset: int
+    limit: int
+    pages: list[ExtractedPageResponse]
 
 
 class UploadResult(BaseModel):
@@ -196,6 +235,7 @@ async def handle_authentication_store_error(
 def _document_response_data(record: DocumentRecord) -> dict[str, object]:
     public_fields = (
         "id",
+        "owner_document_number",
         "name",
         "file_type",
         "file_size",
@@ -362,6 +402,99 @@ def inspect_document(
     )
 
 
+@app.get(
+    "/documents/{document_id}/processing-status",
+    response_model=ProcessingStatusResponse,
+    responses={404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    tags=["documents"],
+)
+def inspect_processing_status(
+    document_id: int,
+    session: Session = Depends(get_db_session),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+) -> ProcessingStatusResponse:
+    result = read_processing_status(
+        document_id,
+        owner_id=principal.user.id,
+        session=session,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Document ID was not found.")
+
+    job_status = result["job_status"]
+    status_map = {
+        "pending": "pending",
+        "processing": "running",
+        "completed": "completed",
+        "failed": "failed",
+    }
+    if job_status is None:
+        status: ProcessingStatus = "not_queued"
+    else:
+        status = status_map[job_status]
+
+    return ProcessingStatusResponse(
+        document_id=result["document_id"],
+        version_number=result["version_number"],
+        status=status,
+        attempt_count=result["attempt_count"] or 0,
+        created_at=result["created_at"],
+        started_at=result["started_at"],
+        completed_at=result["completed_at"],
+        error_summary=(
+            "Processing failed after the configured retry limit."
+            if status == "failed"
+            else None
+        ),
+    )
+
+
+@app.get(
+    "/documents/{document_id}/pages",
+    response_model=ExtractedPagesResponse,
+    responses={404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    tags=["documents"],
+)
+def inspect_extracted_pages(
+    document_id: int,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    session: Session = Depends(get_db_session),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+) -> ExtractedPagesResponse:
+    result = read_extracted_pages(
+        document_id,
+        owner_id=principal.user.id,
+        limit=limit,
+        offset=offset,
+        session=session,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Document ID was not found.")
+
+    return ExtractedPagesResponse(
+        document_id=result["document_id"],
+        version_number=result["version_number"],
+        total=result["total"],
+        offset=offset,
+        limit=limit,
+        pages=[
+            ExtractedPageResponse(
+                page_number=page["page_number"],
+                extracted_text=page["extracted_text"],
+                status=page["status"],
+                error_summary=(
+                    "This page could not be extracted; it may be blank, scanned, "
+                    "or unreadable."
+                    if page["status"] == "unreadable"
+                    else None
+                ),
+            )
+            for page in result["pages"]
+        ],
+    )
+
+
 @app.post(
     "/documents/upload",
     response_model=UploadResult,
@@ -380,6 +513,8 @@ def upload_document(
     session: Session = Depends(get_db_session),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> UploadResult:
+    owner_id = principal.user.id
+    session.rollback()
     filename = file.filename
     if not filename:
         raise HTTPException(status_code=400, detail="An upload filename is required.")
@@ -395,7 +530,7 @@ def upload_document(
             import_dir=IMPORT_DIR,
             storage_dir=STORAGE_DIR,
             session=session,
-            owner_id=principal.user.id,
+            owner_id=owner_id,
         )
     except DocumentImportError as error:
         raise HTTPException(
