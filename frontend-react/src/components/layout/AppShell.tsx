@@ -6,6 +6,7 @@ import {
   Loader2,
   LogOut,
   Menu,
+  MessageSquareText,
   Upload,
   X,
 } from 'lucide-react'
@@ -15,6 +16,12 @@ import { useAuth } from '../../context/useAuth'
 const NAV_ITEMS = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
   { to: '/library', label: 'Document Library', icon: FolderOpen, end: false },
+  {
+    to: '/intelligence',
+    label: 'Document Intelligence',
+    icon: MessageSquareText,
+    end: false,
+  },
   { to: '/upload', label: 'Add Document', icon: Upload, end: false },
 ] as const
 
@@ -157,7 +164,7 @@ export function AppShell() {
       )}
 
       {/* Main content */}
-      <main className="flex-1 lg:pl-64">
+      <main className="min-w-0 flex-1 lg:pl-64">
         <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <Outlet />
         </div>

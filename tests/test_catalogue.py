@@ -2,7 +2,7 @@
 
 import unittest
 
-from document_agent.catalogue import (
+from document_agent.documents.catalogue import (
     DocumentRecord,
     add_document,
     get_document_by_id,

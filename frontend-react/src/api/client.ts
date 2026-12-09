@@ -17,12 +17,16 @@ export function setUnauthorizedHandler(
 export class ApiError extends Error {
   readonly status: number
   readonly detail: string
+  readonly code?: string
+  readonly retryAfter?: number
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, code?: string, retryAfter?: number) {
     super(detail)
     this.name = 'ApiError'
     this.status = status
     this.detail = detail
+    this.code = code
+    this.retryAfter = retryAfter
   }
 }
 
@@ -33,6 +37,7 @@ export interface ApiRequestOptions {
   formData?: FormData
   signal?: AbortSignal
   skipUnauthorizedHandler?: boolean
+  idempotencyKey?: string
 }
 
 interface ValidationErrorItem {
@@ -79,8 +84,12 @@ export async function apiRequest<T>(
     formData,
     signal,
     skipUnauthorizedHandler = false,
+    idempotencyKey,
   } = options
   const headers = new Headers()
+  if (idempotencyKey) {
+    headers.set('Idempotency-Key', idempotencyKey)
+  }
 
   if (token) {
     headers.set('Authorization', `Bearer ${token}`)
@@ -111,11 +120,19 @@ export async function apiRequest<T>(
 
   if (!response.ok) {
     let detail = 'The document API request failed.'
+    let code: string | undefined
     try {
       const payload: unknown = await response.json()
       const parsedDetail = extractErrorDetail(payload)
       if (parsedDetail) {
         detail = parsedDetail
+      } else if (payload && typeof payload === 'object' && 'detail' in payload) {
+        const problem = payload.detail
+        if (problem && typeof problem === 'object' && 'message' in problem
+          && typeof problem.message === 'string') {
+          detail = problem.message
+          if ('code' in problem && typeof problem.code === 'string') code = problem.code
+        }
       }
     } catch {
       // Non-JSON error response; retain fallback message.
@@ -130,7 +147,8 @@ export async function apiRequest<T>(
       unauthorizedHandler()
     }
 
-    throw new ApiError(response.status, detail)
+    const retryHeader = Number(response.headers.get('Retry-After'))
+    throw new ApiError(response.status, detail, code, retryHeader > 0 ? retryHeader : undefined)
   }
 
   if (response.status === 204) {

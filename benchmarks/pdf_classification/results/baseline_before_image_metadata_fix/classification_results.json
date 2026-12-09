@@ -1,0 +1,584 @@
+{
+  "benchmark_version": 1,
+  "configuration": {
+    "ocr_executed": false,
+    "page_analyzer_profile": "standard",
+    "render_scale": 2,
+    "wer_cer_scored": false
+  },
+  "dataset_id": "pdf-page-classification-synthetic",
+  "dataset_sha256": "94e5cae4c98c336bc686bcc45fee6d60a136b68cd6b736e2174e9f4c7654c705",
+  "dataset_version": 1,
+  "document_count": 11,
+  "evaluation_type": "pdf_page_classification",
+  "excluded_records": [],
+  "metrics": {
+    "blank_page_accuracy": 1.0,
+    "blank_skip_recall": 1.0,
+    "confusion_matrix": {
+      "FAILURE": {
+        "FAILURE": 1,
+        "NATIVE": 0,
+        "OCR": 0,
+        "SKIP": 0
+      },
+      "NATIVE": {
+        "FAILURE": 0,
+        "NATIVE": 4,
+        "OCR": 1,
+        "SKIP": 0
+      },
+      "OCR": {
+        "FAILURE": 0,
+        "NATIVE": 0,
+        "OCR": 5,
+        "SKIP": 0
+      },
+      "SKIP": {
+        "FAILURE": 0,
+        "NATIVE": 0,
+        "OCR": 0,
+        "SKIP": 2
+      }
+    },
+    "content_preservation_rate": 1.0,
+    "correct_pages": 12,
+    "evaluated_pages": 13,
+    "false_native_rate": 0.0,
+    "ocr_usage_rate": 0.46153846153846156,
+    "overall_accuracy": 0.9230769230769231,
+    "per_class": {
+      "FAILURE": {
+        "f1": 1.0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "support": 1
+      },
+      "NATIVE": {
+        "f1": 0.888888888888889,
+        "precision": 1.0,
+        "recall": 0.8,
+        "support": 5
+      },
+      "OCR": {
+        "f1": 0.9090909090909091,
+        "precision": 0.8333333333333334,
+        "recall": 1.0,
+        "support": 5
+      },
+      "SKIP": {
+        "f1": 1.0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "support": 2
+      }
+    },
+    "unnecessary_ocr_rate": 0.2
+  },
+  "real_pdf_pages": 0,
+  "records": [
+    {
+      "actual_classification": "NATIVE",
+      "certainty": "high",
+      "classifier_page_kind": "digital",
+      "correct": true,
+      "document_id": "native-digital",
+      "expected_classification": "NATIVE",
+      "fixture_contract_verified": true,
+      "fixture_id": "native_digital",
+      "label_basis": "Native PDF text object without image objects.",
+      "page_number": 1,
+      "reason_codes": [
+        "credible_native_text"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "native",
+      "signals": {
+        "character_count": 34,
+        "image_count": 0,
+        "image_coverage": null,
+        "image_text_uncovered": null,
+        "native_extraction_failed": false,
+        "native_text_available": true,
+        "native_text_block_count": null,
+        "native_text_coverage": null,
+        "native_text_credible": true,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": null,
+        "word_count": 6
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "NATIVE",
+      "certainty": "high",
+      "classifier_page_kind": "digital",
+      "correct": true,
+      "document_id": "short-heading",
+      "expected_classification": "NATIVE",
+      "fixture_contract_verified": true,
+      "fixture_id": "short_heading",
+      "label_basis": "Short native PDF heading.",
+      "page_number": 1,
+      "reason_codes": [
+        "credible_native_text"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "native",
+      "signals": {
+        "character_count": 13,
+        "image_count": 0,
+        "image_coverage": null,
+        "image_text_uncovered": null,
+        "native_extraction_failed": false,
+        "native_text_available": true,
+        "native_text_block_count": null,
+        "native_text_coverage": null,
+        "native_text_credible": true,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": null,
+        "word_count": 2
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "NATIVE",
+      "certainty": "high",
+      "classifier_page_kind": "digital",
+      "correct": true,
+      "document_id": "digital-photo",
+      "expected_classification": "NATIVE",
+      "fixture_contract_verified": true,
+      "fixture_id": "digital_photo",
+      "label_basis": "Native caption plus non-text raster illustration.",
+      "page_number": 1,
+      "reason_codes": [
+        "credible_native_text",
+        "image_presence_did_not_override_native_text"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "native",
+      "signals": {
+        "character_count": 19,
+        "image_count": 1,
+        "image_coverage": null,
+        "image_text_uncovered": false,
+        "native_extraction_failed": false,
+        "native_text_available": true,
+        "native_text_block_count": 1,
+        "native_text_coverage": null,
+        "native_text_credible": true,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": {
+          "estimated_line_count": 2,
+          "foreground_density": 0.2313111111111111,
+          "is_blank": false,
+          "luminance_stddev": 49.242048959021886
+        },
+        "word_count": 2
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "OCR",
+      "certainty": "high",
+      "classifier_page_kind": "mixed",
+      "correct": false,
+      "document_id": "digital-diagram",
+      "expected_classification": "NATIVE",
+      "fixture_contract_verified": true,
+      "fixture_id": "digital_diagram",
+      "label_basis": "Native caption plus geometric raster diagram.",
+      "page_number": 1,
+      "reason_codes": [
+        "native_and_image_text_detected",
+        "ocr_uses_full_page"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "intelligent_ocr",
+      "signals": {
+        "character_count": 16,
+        "image_count": 1,
+        "image_coverage": null,
+        "image_text_uncovered": true,
+        "native_extraction_failed": false,
+        "native_text_available": true,
+        "native_text_block_count": 1,
+        "native_text_coverage": null,
+        "native_text_credible": true,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": {
+          "estimated_line_count": 3,
+          "foreground_density": 0.021166666666666667,
+          "is_blank": false,
+          "luminance_stddev": 29.220090080839924
+        },
+        "word_count": 2
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "OCR",
+      "certainty": "high",
+      "classifier_page_kind": "scanned",
+      "correct": true,
+      "document_id": "scanned-page",
+      "expected_classification": "OCR",
+      "fixture_contract_verified": true,
+      "fixture_id": "scanned_page",
+      "label_basis": "Text is rasterized; no native text layer.",
+      "page_number": 1,
+      "reason_codes": [
+        "image_text_without_credible_native_layer",
+        "ocr_uses_full_page"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "intelligent_ocr",
+      "signals": {
+        "character_count": 0,
+        "image_count": 1,
+        "image_coverage": null,
+        "image_text_uncovered": true,
+        "native_extraction_failed": false,
+        "native_text_available": false,
+        "native_text_block_count": 0,
+        "native_text_coverage": null,
+        "native_text_credible": false,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": {
+          "estimated_line_count": 3,
+          "foreground_density": 0.007141666666666667,
+          "is_blank": false,
+          "luminance_stddev": 12.142311619749803
+        },
+        "word_count": 0
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "OCR",
+      "certainty": "high",
+      "classifier_page_kind": "mixed",
+      "correct": true,
+      "document_id": "mixed-page",
+      "expected_classification": "OCR",
+      "fixture_contract_verified": true,
+      "fixture_id": "mixed_page",
+      "label_basis": "Native heading plus image-based page text.",
+      "page_number": 1,
+      "reason_codes": [
+        "native_and_image_text_detected",
+        "ocr_uses_full_page"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "intelligent_ocr",
+      "signals": {
+        "character_count": 17,
+        "image_count": 1,
+        "image_coverage": null,
+        "image_text_uncovered": true,
+        "native_extraction_failed": false,
+        "native_text_available": true,
+        "native_text_block_count": 1,
+        "native_text_coverage": null,
+        "native_text_credible": true,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": {
+          "estimated_line_count": 4,
+          "foreground_density": 0.008555555555555556,
+          "is_blank": false,
+          "luminance_stddev": 17.532519072294278
+        },
+        "word_count": 2
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "OCR",
+      "certainty": "low",
+      "classifier_page_kind": "ambiguous",
+      "correct": true,
+      "document_id": "ambiguous-image",
+      "expected_classification": "OCR",
+      "fixture_contract_verified": true,
+      "fixture_id": "ambiguous_image",
+      "label_basis": "Native caption plus faint image content with uncertain text status.",
+      "page_number": 1,
+      "reason_codes": [
+        "image_text_status_unknown",
+        "ambiguous_page_routes_to_ocr"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "intelligent_ocr",
+      "signals": {
+        "character_count": 13,
+        "image_count": 1,
+        "image_coverage": null,
+        "image_text_uncovered": null,
+        "native_extraction_failed": false,
+        "native_text_available": true,
+        "native_text_block_count": 1,
+        "native_text_coverage": null,
+        "native_text_credible": true,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": {
+          "estimated_line_count": 1,
+          "foreground_density": 0.0003222222222222222,
+          "is_blank": true,
+          "luminance_stddev": 0.01794765709115617
+        },
+        "word_count": 2
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "SKIP",
+      "certainty": "high",
+      "classifier_page_kind": "blank",
+      "correct": true,
+      "document_id": "blank-page",
+      "expected_classification": "SKIP",
+      "fixture_contract_verified": true,
+      "fixture_id": "blank_page",
+      "label_basis": "Uniform blank PDF page.",
+      "page_number": 1,
+      "reason_codes": [
+        "uniform_blank_render"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "skip",
+      "signals": {
+        "character_count": 0,
+        "image_count": 0,
+        "image_coverage": null,
+        "image_text_uncovered": false,
+        "native_extraction_failed": false,
+        "native_text_available": false,
+        "native_text_block_count": 0,
+        "native_text_coverage": null,
+        "native_text_credible": false,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": {
+          "estimated_line_count": 0,
+          "foreground_density": 0.0,
+          "is_blank": true,
+          "luminance_stddev": 0.0
+        },
+        "word_count": 0
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "OCR",
+      "certainty": "high",
+      "classifier_page_kind": "scanned",
+      "correct": true,
+      "document_id": "faint-scan",
+      "expected_classification": "OCR",
+      "fixture_contract_verified": true,
+      "fixture_id": "faint_scan",
+      "label_basis": "Faint raster text with no native text layer.",
+      "page_number": 1,
+      "reason_codes": [
+        "image_text_without_credible_native_layer",
+        "ocr_uses_full_page"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "intelligent_ocr",
+      "signals": {
+        "character_count": 0,
+        "image_count": 1,
+        "image_coverage": null,
+        "image_text_uncovered": true,
+        "native_extraction_failed": false,
+        "native_text_available": false,
+        "native_text_block_count": 0,
+        "native_text_coverage": null,
+        "native_text_credible": false,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": {
+          "estimated_line_count": 3,
+          "foreground_density": 0.007833333333333333,
+          "is_blank": false,
+          "luminance_stddev": 0.2694688416073781
+        },
+        "word_count": 0
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "NATIVE",
+      "certainty": "high",
+      "classifier_page_kind": "digital",
+      "correct": true,
+      "document_id": "mixed-multipage",
+      "expected_classification": "NATIVE",
+      "fixture_contract_verified": true,
+      "fixture_id": "native_digital",
+      "label_basis": "First page: native text.",
+      "page_number": 1,
+      "reason_codes": [
+        "credible_native_text"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "native",
+      "signals": {
+        "character_count": 34,
+        "image_count": 0,
+        "image_coverage": null,
+        "image_text_uncovered": null,
+        "native_extraction_failed": false,
+        "native_text_available": true,
+        "native_text_block_count": null,
+        "native_text_coverage": null,
+        "native_text_credible": true,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": null,
+        "word_count": 6
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "OCR",
+      "certainty": "high",
+      "classifier_page_kind": "scanned",
+      "correct": true,
+      "document_id": "mixed-multipage",
+      "expected_classification": "OCR",
+      "fixture_contract_verified": true,
+      "fixture_id": "scanned_page",
+      "label_basis": "Second page: rasterized text.",
+      "page_number": 2,
+      "reason_codes": [
+        "image_text_without_credible_native_layer",
+        "ocr_uses_full_page"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "intelligent_ocr",
+      "signals": {
+        "character_count": 0,
+        "image_count": 1,
+        "image_coverage": null,
+        "image_text_uncovered": true,
+        "native_extraction_failed": false,
+        "native_text_available": false,
+        "native_text_block_count": 0,
+        "native_text_coverage": null,
+        "native_text_credible": false,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": {
+          "estimated_line_count": 3,
+          "foreground_density": 0.007141666666666667,
+          "is_blank": false,
+          "luminance_stddev": 12.142311619749803
+        },
+        "word_count": 0
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "SKIP",
+      "certainty": "high",
+      "classifier_page_kind": "blank",
+      "correct": true,
+      "document_id": "mixed-multipage",
+      "expected_classification": "SKIP",
+      "fixture_contract_verified": true,
+      "fixture_id": "blank_page",
+      "label_basis": "Third page: uniform blank page.",
+      "page_number": 3,
+      "reason_codes": [
+        "uniform_blank_render"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "skip",
+      "signals": {
+        "character_count": 0,
+        "image_count": 0,
+        "image_coverage": null,
+        "image_text_uncovered": false,
+        "native_extraction_failed": false,
+        "native_text_available": false,
+        "native_text_block_count": 0,
+        "native_text_coverage": null,
+        "native_text_credible": false,
+        "page_rotation": 0,
+        "render_failed": false,
+        "replacement_character_count": 0,
+        "visual_analysis": {
+          "estimated_line_count": 0,
+          "foreground_density": 0.0,
+          "is_blank": true,
+          "luminance_stddev": 0.0
+        },
+        "word_count": 0
+      },
+      "source_type": "synthetic"
+    },
+    {
+      "actual_classification": "FAILURE",
+      "certainty": "high",
+      "classifier_page_kind": "unreadable",
+      "correct": true,
+      "document_id": "unreadable-document",
+      "expected_classification": "FAILURE",
+      "fixture_contract_verified": true,
+      "fixture_id": "corrupt_pdf",
+      "label_basis": "Deterministic invalid PDF bytes.",
+      "page_number": 1,
+      "reason_codes": [
+        "document_unreadable"
+      ],
+      "reference_verification_status": "synthetic_fixture_verified",
+      "selected_extraction_method": "failure",
+      "signals": {
+        "character_count": 0,
+        "image_count": null,
+        "image_coverage": null,
+        "image_text_uncovered": null,
+        "native_extraction_failed": true,
+        "native_text_available": false,
+        "native_text_block_count": null,
+        "native_text_coverage": null,
+        "native_text_credible": false,
+        "page_rotation": null,
+        "render_failed": true,
+        "replacement_character_count": 0,
+        "visual_analysis": null,
+        "word_count": 0
+      },
+      "source_type": "synthetic"
+    }
+  ],
+  "reference_verification_statuses": {
+    "synthetic_fixture_verified": 13
+  },
+  "runtime_dependencies": {
+    "Pillow": "13.0.0",
+    "pypdf": "7.2.0",
+    "pypdfium2": "5.15.2"
+  },
+  "synthetic_pages": 13
+}

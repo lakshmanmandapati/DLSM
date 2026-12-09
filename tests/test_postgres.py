@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import multiprocessing
 import os
 import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from threading import Barrier, Event
 from typing import Iterator
 from uuid import uuid4
@@ -16,13 +18,14 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from unittest.mock import patch
 
-from document_agent.catalogue import (
+from document_agent.documents.catalogue import (
     CatalogueError,
     add_document,
     add_version,
@@ -33,11 +36,12 @@ from document_agent.catalogue import (
     list_versions,
     update_document,
 )
-from document_agent.database import (
+from document_agent.db.database import (
     DatabaseConfigurationError,
+    check_connection,
     get_engine,
 )
-from document_agent.db_models import (
+from document_agent.db.db_models import (
     CollectionModel,
     DocumentModel,
     ExtractedPageModel,
@@ -46,15 +50,14 @@ from document_agent.db_models import (
     UserSessionModel,
     VersionModel,
 )
-from document_agent.json_migration import JSONMigrationError, migrate_json_catalogue
-from document_agent.importer import import_file
-from document_agent.postgres_catalogue import (
+from document_agent.db.json_migration import JSONMigrationError, migrate_json_catalogue
+from document_agent.documents.importer import import_file
+from document_agent.db.postgres_catalogue import (
     PostgresCatalogueError,
     insert_document as insert_postgres_document,
     storage_path_is_referenced,
 )
-from document_agent.psycopg_examples import (
-    check_connection,
+from python_fundamental.psycopg_examples import (
     demonstrate_rollback,
     find_document,
     find_document_by_name,
@@ -62,14 +65,16 @@ from document_agent.psycopg_examples import (
     list_document_names,
     update_document_name as psycopg_update_document_name,
 )
-from document_agent.sqlalchemy_examples import (
+from python_fundamental.sqlalchemy_examples import (
     demonstrate_orm_rollback,
     insert_document as orm_insert_document,
     lookup_document,
     update_document_name as orm_update_document_name,
 )
-from document_agent.page_extractor import PageExtractionResult
-from document_agent.worker import (
+from document_agent.processing.page_extractor import PageExtractionResult
+from document_agent.processing.provider_quota import _LIMITS
+from document_agent.processing.shared_provider_quota import SharedProviderQuota
+from document_agent.processing.worker import (
     ClaimedJob,
     RecoveryResult,
     claim_pending_job,
@@ -81,6 +86,103 @@ from document_agent.worker import (
     renew_job_lease,
     run_worker,
 )
+
+
+def _reserve_shared_quota(quota: SharedProviderQuota, prompt: int = 15, completion: int = 10):
+    return quota.reserve(prompt, completion, deadline=time.monotonic() + 5, check=lambda: None)
+
+
+def _compete_for_shared_quota(barrier, results) -> None:
+    barrier.wait(timeout=10)
+    reservation, reason, _ = _reserve_shared_quota(SharedProviderQuota())
+    results.put((reservation is not None, reason))
+
+
+@pytest.fixture
+def provider_quota_scope(db_engine, monkeypatch):
+    scope = f"quota_test_{uuid4().hex}"
+    monkeypatch.setenv("GROQ_QUOTA_SCOPE", scope)
+    for name, *_ in _LIMITS:
+        monkeypatch.setenv(f"GROQ_SHARED_{name}", "0")
+    monkeypatch.setenv("GROQ_SHARED_RPM", "1")
+    yield scope
+    with db_engine.begin() as connection:
+        for used_scope in (scope, f"{scope}_other"):
+            connection.execute(text("DELETE FROM provider_quota_reservations WHERE scope = :scope"), {"scope": used_scope})
+            connection.execute(text("DELETE FROM provider_quota_scopes WHERE scope = :scope"), {"scope": used_scope})
+
+
+def test_provider_quota_competing_processes(db_engine, provider_quota_scope):
+    # Create the scope before racing to isolate the row-lock admission path.
+    with db_engine.begin() as connection:
+        connection.execute(text("INSERT INTO provider_quota_scopes (scope) VALUES (:scope)"),
+                           {"scope": provider_quota_scope})
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    results = context.Queue()
+    processes = [context.Process(target=_compete_for_shared_quota, args=(barrier, results)) for _ in range(2)]
+    try:
+        for process in processes:
+            process.start()
+        outcomes = [results.get(timeout=15) for _ in processes]
+        assert outcomes.count((True, None)) == outcomes.count((False, "rpm")) == 1
+        for process in processes:
+            process.join(timeout=5)
+            assert process.exitcode == 0
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+        results.close()
+
+    # Both processes exited without settling. A newly started coordinator
+    # still sees the reservation and can't use the same allowance.
+    assert _reserve_shared_quota(SharedProviderQuota())[1] == "rpm"
+
+
+def test_provider_quota_settlement_retains_tokens_and_expires(db_engine, provider_quota_scope, monkeypatch):
+    monkeypatch.setenv("GROQ_SHARED_RPM", "0")
+    monkeypatch.setenv("GROQ_SHARED_TPM", "60")
+    quota = SharedProviderQuota()
+    first, _, _ = _reserve_shared_quota(quota)
+    assert first is not None
+    quota.settle(first, dispatched=True, usage=None)
+    second, _, _ = _reserve_shared_quota(quota)
+    assert second is not None
+    quota.settle(second, dispatched=True, usage=SimpleNamespace(prompt_tokens=25, completion_tokens=15))
+    assert _reserve_shared_quota(SharedProviderQuota(), 1, 1)[1] == "tpm"
+    with db_engine.begin() as connection:
+        assert connection.execute(text("""
+            SELECT total, settled FROM provider_quota_reservations WHERE scope = :scope ORDER BY total
+        """), {"scope": provider_quota_scope}).all() == [(25, True), (40, True)]
+        connection.execute(text("""
+            UPDATE provider_quota_reservations SET accounted_at = accounted_at - 86401 WHERE scope = :scope
+        """), {"scope": provider_quota_scope})
+    unused, _, _ = _reserve_shared_quota(quota)
+    assert unused is not None
+    quota.settle(unused, dispatched=False, usage=None)
+    with db_engine.connect() as connection:
+        assert connection.execute(text("""
+            SELECT count(*) FROM provider_quota_reservations WHERE scope = :scope
+        """), {"scope": provider_quota_scope}).scalar_one() == 0
+
+
+def test_provider_quota_cooldown_survives_restart_and_is_scope_isolated(provider_quota_scope, monkeypatch):
+    quota = SharedProviderQuota()
+    assert quota.cooldown(60) > 58
+    fresh_quota = SharedProviderQuota()
+    assert fresh_quota.cooldown(1) > 55
+    assert _reserve_shared_quota(fresh_quota)[1] == "cooldown"
+    monkeypatch.setenv("GROQ_QUOTA_SCOPE", f"{provider_quota_scope}_other")
+    assert _reserve_shared_quota(quota)[0] is not None
+
+
+def test_provider_quota_rejects_mismatched_allowances_in_same_scope(provider_quota_scope, monkeypatch):
+    assert _reserve_shared_quota(SharedProviderQuota())[0] is not None
+    monkeypatch.setenv("GROQ_SHARED_RPM", "10")
+    with pytest.raises(ValueError, match="same allowances"):
+        _reserve_shared_quota(SharedProviderQuota())
 
 
 @pytest.fixture(scope="session")
@@ -350,7 +452,7 @@ def test_import_write_failure_cleans_copy_but_preserves_referenced_storage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import document_agent.postgres_catalogue as postgres_catalogue
+    import document_agent.db.postgres_catalogue as postgres_catalogue
 
     import_dir = tmp_path / "incoming"
     storage_dir = tmp_path / "managed"
@@ -638,7 +740,7 @@ def test_stage7_downgrade_refuses_to_lose_ownership_or_duplicate_hashes(
 
     with db_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0006_owner_document_numbers"
+            ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
         )
     with Session(db_engine) as session:
         users = [session.get(UserModel, user_id) for user_id in user_ids]
@@ -1029,7 +1131,7 @@ def test_processing_migration_downgrade_refuses_to_drop_job_or_page_data(
 
     with db_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0006_owner_document_numbers"
+            ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
         )
     with Session(db_engine) as session:
         assert session.get(ProcessingJobModel, job_id) is not None
@@ -1078,7 +1180,7 @@ def test_retry_schedule_migration_downgrade_preserves_scheduled_retries(
 
     with db_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0006_owner_document_numbers"
+            ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
         )
     with Session(db_engine) as session:
         job = session.get(ProcessingJobModel, job_id)
@@ -1118,7 +1220,7 @@ def test_cli_catalogue_inspection_uses_test_postgresql(
     source.write_text("CLI preview content", encoding="utf-8")
     outcome = import_file(source, import_dir=import_dir, storage_dir=storage_dir)
     assert outcome.document is not None
-    monkeypatch.setattr("main.STORAGE_DIR", storage_dir)
+    monkeypatch.setattr("document_agent.cli.STORAGE_DIR", storage_dir)
 
     main(["inspect", str(outcome.document["id"])])
 
@@ -1133,8 +1235,8 @@ def test_streamlit_inspection_uses_test_postgresql(
 ) -> None:
     from streamlit.testing.v1 import AppTest
 
-    import document_agent.api as api
-    import document_agent.api_client as api_client_module
+    import document_agent.api.application as api
+    import document_agent.api.client as api_client_module
 
     monkeypatch.setenv("DOCUMENT_LIBRARY_ENV", "test")
     incoming = tmp_path / "incoming"
@@ -1377,7 +1479,7 @@ def test_slow_extraction_renews_lease_and_completes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import document_agent.worker as worker_module
+    import document_agent.processing.worker as worker_module
 
     storage_dir = tmp_path / "managed"
     storage_dir.mkdir()
@@ -1786,7 +1888,7 @@ def test_lease_expiry_during_page_persistence_rolls_back_results(
     db_engine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import document_agent.worker as worker_module
+    import document_agent.processing.worker as worker_module
 
     job_id, version_id, _ = _create_worker_job(
         db_engine,
@@ -1825,7 +1927,7 @@ def test_lease_expiry_during_page_persistence_rolls_back_results(
 def test_heartbeat_shutdown_is_bounded_when_database_call_stalls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import document_agent.worker as worker_module
+    import document_agent.processing.worker as worker_module
 
     claim = ClaimedJob(
         job_id=1,
@@ -1959,7 +2061,7 @@ def test_worker_rejects_missing_traversal_and_symlink_paths(
 
 
 def test_worker_once_and_graceful_stop_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    import document_agent.worker as worker_module
+    import document_agent.processing.worker as worker_module
 
     claim = ClaimedJob(
         job_id=1,
@@ -2013,7 +2115,7 @@ def test_worker_once_and_graceful_stop_are_bounded(monkeypatch: pytest.MonkeyPat
 def test_worker_cli_once_passes_limits_without_polling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import document_agent.worker as worker_module
+    import document_agent.processing.worker as worker_module
 
     received_options: dict[str, object] = {}
 
@@ -2045,7 +2147,7 @@ def test_worker_cli_once_passes_limits_without_polling(
 def test_worker_rejects_short_leases_and_invalid_shared_retry_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import document_agent.worker as worker_module
+    import document_agent.processing.worker as worker_module
 
     with pytest.raises(ValueError, match="at least 3 seconds"):
         claim_pending_job(lease_duration=timedelta(seconds=2))
@@ -2057,3 +2159,564 @@ def test_worker_rejects_short_leases_and_invalid_shared_retry_limit(
         worker_module.configured_max_attempts()
     with pytest.raises(SystemExit):
         worker_module.main(["--lease-seconds", "2"])
+
+
+def _phase3_version(db_engine, *, owner_id=None, document_id=None, pages=()):
+    from document_agent.processing.document_profile import DocumentProfileRequest
+
+    with Session(db_engine) as session:
+        if owner_id is None:
+            owner = UserModel(username=f"stage7-test-{uuid4().hex}", password_hash="synthetic")
+            session.add(owner)
+            session.flush()
+            owner_id = owner.id
+        if document_id is None:
+            document = DocumentModel(name=_unique_name("intelligence"), file_type="TXT", owner_id=owner_id)
+            session.add(document)
+            session.flush()
+            document_id = document.id
+        last_number = session.scalar(
+            select(func.max(VersionModel.version_number)).where(VersionModel.document_id == document_id)
+        )
+        version = VersionModel(document_id=document_id, version_number=(last_number or 0) + 1)
+        session.add(version)
+        session.flush()
+        request = DocumentProfileRequest(owner_id=owner_id, document_id=document_id, version_id=version.id)
+        for number, (status, extracted_text) in enumerate(pages, start=1):
+            session.add(ExtractedPageModel(
+                version_id=version.id, page_number=number, status=status, extracted_text=extracted_text,
+            ))
+        session.commit()
+    return request
+
+
+def _phase3_mock_model(monkeypatch, *, title="Compressor inventory", summary="Lists stock and suppliers."):
+    from document_agent.processing import llm_client
+
+    def request_model(model, *, data, **kwargs):
+        page = data["pages"][0]
+        quote = page["text"]
+        facts = []
+        if "AX-7/04" in quote:
+            facts.append({
+                "label": "Part reference", "value": "AX-7/04",
+                "evidence": {"page_number": page["page_number"], "quote": quote},
+            })
+        return model.model_validate_json(json.dumps({
+            "status": "identified", "category": "Manufacturing", "document_type": "Stock inventory",
+            "title": title, "purpose": "Report stock.", "context": "Warehouse receiving.",
+            "summary": summary, "languages": ["English"], "topics": ["Materials"],
+            "entities": [{"name": "Acme", "kind": "Supplier"}],
+            "available_information": ["Part references"], "sections": [
+                {"title": "Parts", "start_page": page["page_number"], "end_page": page["page_number"]},
+            ],
+            "key_facts": facts,
+            "supporting_quotes": [{"page_number": page["page_number"], "quote": quote}],
+        }))
+
+    monkeypatch.setattr(llm_client, "request_model", request_model)
+
+
+def test_phase3_publication_index_scope_refresh_and_version_history(db_engine, monkeypatch):
+    from document_agent.db.intelligence_repository import (
+        claim_intelligence_job, get_version_intelligence, schedule_intelligence_backfill,
+    )
+    from document_agent.processing.intelligence_worker import process_intelligence_job
+    from document_agent.processing.retrieval import ContextualSearch, search_contextual_documents
+
+    source = "Stock reference AX-7/04."
+    first = _phase3_version(db_engine, pages=(("extracted", source), ("unreadable", None)))
+    second = _phase3_version(db_engine, owner_id=first.owner_id, pages=(("extracted", "Notes."),))
+    outsider = _phase3_version(db_engine, pages=(("extracted", source),))
+    assert schedule_intelligence_backfill(owner_id=first.owner_id, dry_run=False).scheduled == 2
+    lease = timedelta(seconds=30)
+    _phase3_mock_model(monkeypatch)
+    claim = claim_intelligence_job(lease_duration=lease, max_attempts=3)
+    assert claim.request == first
+    assert process_intelligence_job(claim, lease_duration=lease, max_attempts=3)
+    state = get_version_intelligence(first)
+    assert state.status == "completed" and state.freshness == "current"
+    assert state.profile.coverage.status == "partial"
+    assert state.profile.key_facts[0].evidence.quote == source
+    assert state.profile.key_facts[0].evidence.version_id == first.version_id
+    assert get_version_intelligence(first.model_copy(update={"owner_id": outsider.owner_id})) is None
+
+    _phase3_mock_model(monkeypatch, title="Warehouse notes", summary="The compressor is stocked here.")
+    claim = claim_intelligence_job(lease_duration=lease, max_attempts=3)
+    assert claim.request == second
+    assert process_intelligence_job(claim, lease_duration=lease, max_attempts=3)
+    exact = ContextualSearch(
+        category="manufacturing", document_type="Stock Inventory", entity="ACME",
+        topic="Materials", available_information="Part references", exact_value="ax-7/04",
+    )
+    matches = search_contextual_documents(exact, owner_id=first.owner_id)
+    assert [(item.version_id, item.coverage_status) for item in matches] == [(first.version_id, "partial")]
+    assert not search_contextual_documents(exact, owner_id=outsider.owner_id)
+    assert not search_contextual_documents(
+        exact.model_copy(update={"exact_value": "AX 7 04"}), owner_id=first.owner_id
+    )
+    ranked = search_contextual_documents(
+        ContextualSearch(query="compressor", document_ids=(first.document_id, second.document_id)),
+        owner_id=first.owner_id,
+    )
+    assert [match.version_id for match in ranked] == [first.version_id, second.version_id]
+    assert ranked[0].score > ranked[1].score
+    assert search_contextual_documents(
+        ContextualSearch(query="compressor", offset=1, limit=1), owner_id=first.owner_id
+    ) == ranked[1:]
+
+    latest = _phase3_version(
+        db_engine, owner_id=first.owner_id, document_id=first.document_id,
+    )
+    assert get_version_intelligence(latest).requires_extraction
+    assert not search_contextual_documents(exact, owner_id=first.owner_id)
+    assert search_contextual_documents(
+        exact.model_copy(update={"version_ids": (first.version_id,)}), owner_id=first.owner_id,
+    )[0].version_id == first.version_id
+
+    with Session(db_engine) as session:
+        page = session.scalar(select(ExtractedPageModel).where(
+            ExtractedPageModel.version_id == first.version_id, ExtractedPageModel.page_number == 1,
+        ))
+        page.extracted_text = "Replacement text."
+        session.commit()
+    assert get_version_intelligence(first).status == "stale"
+    assert not search_contextual_documents(
+        exact.model_copy(update={"version_ids": (first.version_id,)}), owner_id=first.owner_id,
+    )
+    _phase3_mock_model(monkeypatch, title="Replacement inventory", summary="Replacement search wording.")
+    claim = claim_intelligence_job(lease_duration=lease, max_attempts=3)
+    assert claim.request == first
+    assert process_intelligence_job(claim, lease_duration=lease, max_attempts=3)
+    refreshed = get_version_intelligence(first)
+    assert refreshed.profile.source_fingerprint != state.profile.source_fingerprint
+    assert search_contextual_documents(
+        ContextualSearch(query="replacement", version_ids=(first.version_id,)), owner_id=first.owner_id,
+    )[0].title == "Replacement inventory"
+
+
+def test_phase3_extraction_scheduling_and_blank_pages(db_engine, monkeypatch):
+    from document_agent.db.db_models import DocumentIntelligenceModel
+    from document_agent.db.intelligence_repository import claim_intelligence_job, get_version_intelligence
+    from document_agent.processing import llm_client
+    from document_agent.processing.document_profile import DocumentProfileRequest
+    from document_agent.processing.intelligence_worker import process_intelligence_job
+
+    _, version_id, _ = _create_worker_job(db_engine, storage_path="synthetic.txt")
+    extraction = claim_pending_job()
+    assert extraction.version_id == version_id
+    assert complete_job(extraction, [PageExtractionResult(1, "Canonical text.", "extracted")])
+    lease = timedelta(seconds=30)
+    claim = claim_intelligence_job(lease_duration=lease, max_attempts=3)
+    assert claim.request.version_id == version_id
+
+    def configuration_missing(*args, **kwargs):
+        raise llm_client.LLMConfigurationError("private provider detail")
+
+    monkeypatch.setattr(llm_client, "request_model", configuration_missing)
+    assert not process_intelligence_job(claim, lease_duration=lease, max_attempts=3)
+    assert get_version_intelligence(claim.request).failure_reason == "configuration"
+    with Session(db_engine) as session:
+        assert session.get(ProcessingJobModel, extraction.job_id).status == "completed"
+        assert session.scalar(select(ExtractedPageModel.extracted_text).where(
+            ExtractedPageModel.version_id == version_id,
+        )) == "Canonical text."
+    _, blank_version, blank_owner = _create_worker_job(db_engine, storage_path="blank.txt")
+    extraction = claim_pending_job()
+    assert extraction.version_id == blank_version
+    assert complete_job(extraction, [PageExtractionResult(1, "\u3000\t", "extracted")])
+    request = DocumentProfileRequest(
+        document_id=extraction.document_id, owner_id=blank_owner, version_id=blank_version,
+    )
+    assert get_version_intelligence(request).status == "no_usable_content"
+    assert claim_intelligence_job(lease_duration=lease, max_attempts=3) is None
+    with Session(db_engine) as session:
+        status = session.get(DocumentIntelligenceModel, blank_version)
+        assert status.attempt_count == 0 and status.profile is None
+
+
+def test_phase3_backfill_migration_preserves_data_and_is_resumable(db_engine):
+    from document_agent.db.db_models import DocumentIntelligenceModel
+    from document_agent.db.intelligence_repository import schedule_intelligence_backfill
+
+    _migrate(db_engine, command.downgrade, "0006_owner_document_numbers")
+    try:
+        first = _phase3_version(db_engine, pages=(("ocr_extracted", "Harbor schedule"),))
+        second = _phase3_version(db_engine, owner_id=first.owner_id)
+        third = _phase3_version(db_engine, owner_id=first.owner_id, pages=(("unreadable", None),))
+        outsider = _phase3_version(db_engine, pages=(("extracted", "Do not schedule"),))
+    finally:
+        _migrate(db_engine, command.upgrade, "head")
+    preview = schedule_intelligence_backfill(owner_id=first.owner_id, limit=1)
+    assert (preview.eligible, preview.scheduled, preview.next_after_version_id) == (1, 0, first.version_id)
+    with Session(db_engine) as session:
+        assert session.get(DocumentIntelligenceModel, first.version_id) is None
+    fill = schedule_intelligence_backfill(owner_id=first.owner_id, limit=1, dry_run=False)
+    assert (fill.eligible, fill.scheduled) == (1, 1)
+    assert schedule_intelligence_backfill(owner_id=first.owner_id, limit=1).already_queued == 1
+    rest = schedule_intelligence_backfill(
+        owner_id=first.owner_id, after_version_id=fill.next_after_version_id, dry_run=False,
+    )
+    assert (rest.examined, rest.no_usable_content, rest.requires_extraction) == (2, 1, 1)
+    with Session(db_engine) as session:
+        scheduled = session.get(DocumentIntelligenceModel, first.version_id)
+        assert scheduled.owner_id == first.owner_id and scheduled.status == "pending"
+        assert session.get(DocumentIntelligenceModel, second.version_id) is None
+        assert session.get(DocumentIntelligenceModel, third.version_id).status == "no_usable_content"
+        assert session.get(DocumentIntelligenceModel, outsider.version_id) is None
+        assert session.scalar(select(ExtractedPageModel.extracted_text).where(
+            ExtractedPageModel.version_id == first.version_id,
+        )) == "Harbor schedule"
+    _migrate(db_engine, command.downgrade, "0006_owner_document_numbers")
+    try:
+        with Session(db_engine) as session:
+            assert session.get(VersionModel, first.version_id) is not None
+            assert session.scalar(select(ExtractedPageModel.extracted_text).where(
+                ExtractedPageModel.version_id == first.version_id,
+            )) == "Harbor schedule"
+    finally:
+        _migrate(db_engine, command.upgrade, "head")
+
+
+def test_phase3_claim_races_recovery_and_ownership_change(db_engine, monkeypatch):
+    from document_agent.db.db_models import DocumentIntelligenceModel
+    from document_agent.db.intelligence_repository import (
+        claim_intelligence_job, fail_intelligence_job, get_version_intelligence,
+        publish_intelligence, recover_intelligence_jobs, schedule_intelligence_backfill,
+    )
+    from document_agent.processing.document_understanding import understand_document
+
+    request = _phase3_version(db_engine, pages=(("extracted", "Stock reference AX-7/04."),))
+    other = _phase3_version(db_engine)
+    schedule_intelligence_backfill(owner_id=request.owner_id, dry_run=False)
+    lease = timedelta(seconds=30)
+    barrier = Barrier(2)
+
+    def claim_at_barrier():
+        barrier.wait(timeout=5)
+        return claim_intelligence_job(lease_duration=lease, max_attempts=3)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = [executor.submit(claim_at_barrier) for _ in range(2)]
+        claims = [future.result(timeout=10) for future in results]
+    assert sum(claim is not None for claim in claims) == 1
+    old = next(claim for claim in claims if claim is not None)
+    assert old.request == request
+    _phase3_mock_model(monkeypatch)
+    profile = understand_document(request)
+
+    with Session(db_engine) as session:
+        job = session.get(DocumentIntelligenceModel, request.version_id)
+        job.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+        session.commit()
+    assert recover_intelligence_jobs(max_attempts=3) == (1, 0)
+    assert claim_intelligence_job(lease_duration=lease, max_attempts=3) is None
+    with Session(db_engine) as session:
+        job = session.get(DocumentIntelligenceModel, request.version_id)
+        job.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+    retry = claim_intelligence_job(lease_duration=lease, max_attempts=3)
+    assert retry.attempt == 2 and retry.token != old.token
+    assert publish_intelligence(old, profile) == "claim_lost"
+    assert fail_intelligence_job(retry, reason="timeout", retryable=True, max_attempts=2)
+    assert get_version_intelligence(request).status == "failed"
+    assert schedule_intelligence_backfill(owner_id=request.owner_id).skipped == 1
+    assert schedule_intelligence_backfill(
+        owner_id=request.owner_id, retry_failed=True, dry_run=False,
+    ).scheduled == 1
+    claim = claim_intelligence_job(lease_duration=lease, max_attempts=3)
+    assert publish_intelligence(claim, profile) == "published"
+
+    with Session(db_engine) as session:
+        session.get(DocumentModel, request.document_id).owner_id = other.owner_id
+        session.commit()
+    assert get_version_intelligence(request) is None
+    new_request = request.model_copy(update={"owner_id": other.owner_id})
+    assert get_version_intelligence(new_request).status == "not_scheduled"
+    assert get_version_intelligence(new_request).profile is None
+
+
+def test_phase3_source_and_producer_changes_reject_outdated_intelligence(db_engine, monkeypatch):
+    from document_agent.db.db_models import DocumentIntelligenceModel
+    from document_agent.db.intelligence_repository import (
+        claim_intelligence_job, get_version_intelligence, publish_intelligence,
+        schedule_intelligence_backfill,
+    )
+    from document_agent.processing.document_understanding import understand_document
+    from document_agent.processing.retrieval import ContextualSearch, search_contextual_documents
+
+    request = _phase3_version(db_engine, pages=(("extracted", "Stock reference AX-7/04."),))
+    schedule_intelligence_backfill(owner_id=request.owner_id, dry_run=False)
+    lease = timedelta(seconds=30)
+    old = claim_intelligence_job(lease_duration=lease, max_attempts=3)
+    _phase3_mock_model(monkeypatch)
+    previous_profile = understand_document(request)
+    with Session(db_engine) as session:
+        page = session.scalar(select(ExtractedPageModel).where(
+            ExtractedPageModel.version_id == request.version_id,
+        ))
+        page.extracted_text = "Source changed while profiling."
+        session.commit()
+    assert publish_intelligence(old, previous_profile) == "claim_lost"
+    current = claim_intelligence_job(lease_duration=lease, max_attempts=3)
+    assert publish_intelligence(current, previous_profile) == "source_changed"
+    assert publish_intelligence(current, understand_document(request)) == "published"
+    with Session(db_engine) as session:
+        state = session.get(DocumentIntelligenceModel, request.version_id)
+        state.producer_revision = "retired/1"
+        session.commit()
+    assert get_version_intelligence(request).freshness == "stale"
+    assert not search_contextual_documents(ContextualSearch(), owner_id=request.owner_id)
+    report = schedule_intelligence_backfill(owner_id=request.owner_id, dry_run=False)
+    assert (report.eligible, report.scheduled) == (1, 1)
+    with Session(db_engine) as session:
+        job = session.get(DocumentIntelligenceModel, request.version_id)
+        assert job.status == "pending" and job.attempt_count == 0 and job.profile is None
+
+
+def test_research_selection_resolves_owned_pins_latest_versions_and_catalogue_restrictions(db_engine):
+    from document_agent.db.postgres_catalogue import OwnedResearchVersion, resolve_owned_research_versions
+
+    original = _phase3_version(db_engine)
+    newer = _phase3_version(
+        db_engine, owner_id=original.owner_id, document_id=original.document_id,
+    )
+    sibling = _phase3_version(db_engine, owner_id=original.owner_id)
+    outsider = _phase3_version(db_engine)
+    with Session(db_engine) as session:
+        collection = CollectionModel(name=_unique_name("research"))
+        session.add(collection)
+        session.flush()
+        session.get(DocumentModel, original.document_id).collection_id = collection.id
+        session.get(DocumentModel, sibling.document_id).status = "archived"
+        versionless = DocumentModel(
+            name=_unique_name("versionless"), owner_id=original.owner_id, file_type="TXT",
+        )
+        session.add(versionless)
+        session.flush()
+        collection_id = collection.id
+        versionless_id = versionless.id
+        session.commit()
+
+    selected = (original.document_id, sibling.document_id, outsider.document_id, versionless_id)
+    assert resolve_owned_research_versions(owner_id=original.owner_id, document_ids=selected) == (
+        OwnedResearchVersion(original.document_id, newer.version_id),
+        OwnedResearchVersion(sibling.document_id, sibling.version_id),
+        OwnedResearchVersion(versionless_id, None),
+    )
+    assert resolve_owned_research_versions(
+        owner_id=original.owner_id, document_ids=selected, collection_id=collection_id,
+        exclude_archived=True, file_types=("TXT",),
+        pinned_versions=((original.document_id, original.version_id),),
+    ) == (OwnedResearchVersion(original.document_id, original.version_id),)
+    assert resolve_owned_research_versions(
+        owner_id=original.owner_id, document_ids=(original.document_id,),
+        pinned_versions=((original.document_id, sibling.version_id),),
+    ) == (OwnedResearchVersion(original.document_id, None),)
+
+
+def test_research_manifest_exact_page_windows_and_source_revision(db_engine):
+    from document_agent.processing.research_plan import AuthorizedScope, SelectedVersion
+    from document_agent.processing.research_tools import ResearchTools, target_key
+    from document_agent.processing.retrieval import CatalogueRestrictions
+
+    old = _phase3_version(db_engine, pages=(("extracted", "ABCDéFGHIJ"), ("unreadable", None)))
+    newer = _phase3_version(
+        db_engine, owner_id=old.owner_id, document_id=old.document_id,
+        pages=(("extracted", "Newer text."),),
+    )
+    outsider = _phase3_version(db_engine, pages=(("extracted", "Other owner."),))
+    selected = (SelectedVersion(document_id=old.document_id, version_id=old.version_id),)
+    scope = AuthorizedScope(
+        owner_id=old.owner_id, kind="selected", targets=selected,
+        restrictions=CatalogueRestrictions(file_types=("TXT",)),
+    )
+    tools = ResearchTools(scope, time.monotonic() + 30)
+    ceilings = tools.ceilings()
+    seal = tools.seal(ceilings, selected)
+    assert (seal.documents, seal.entries, seal.versions) == (1, 1, 1)
+    target, = tools.manifest_page(seal, selected, limit=1)
+    assert target.version_id == old.version_id and target.version_id != newer.version_id
+    assert tools.manifest_page(seal, selected, after=target_key(target), limit=1) == ()
+    window, unreadable = tools.pages(target, page=1, offset=4, characters=3, limit=2)
+    assert (window.start, window.text, window.before, window.after) == (4, "éFG", "CD", "HI")
+    assert unreadable.page == 2 and unreadable.status == "unreadable"
+    stamps = tools.stamps((target,))
+    with Session(db_engine) as session:
+        page = session.scalar(select(ExtractedPageModel).where(
+            ExtractedPageModel.version_id == old.version_id, ExtractedPageModel.page_number == 1,
+        ))
+        page.extracted_text = "Changed."
+        session.commit()
+    assert tools.stamps((target,)) != stamps
+    assert tools.seal(ceilings, selected) == seal
+
+    library_tools = ResearchTools(AuthorizedScope(
+        owner_id=old.owner_id, kind="library", targets=(), restrictions=CatalogueRestrictions(),
+    ), time.monotonic() + 30)
+    assert not library_tools.stamps((
+        SelectedVersion(document_id=outsider.document_id, version_id=outsider.version_id),
+    ))
+    current_seal = library_tools.seal(library_tools.ceilings(), None)
+    current, = library_tools.manifest_page(current_seal, None, limit=1)
+    assert current.version_id == newer.version_id
+
+
+def test_answer_pipeline_rechecks_database_canonical_evidence_and_revision(db_engine, monkeypatch):
+    from document_agent.auth import AuthenticatedPrincipal
+    from document_agent.processing import llm_client
+    from document_agent.processing.answer_intelligence import answer_question, generate_research_answer
+    from document_agent.processing.research_plan import ResearchQueryRequest
+
+    text = "Pump P-4 | Amount: USD 42.10."
+    source = _phase3_version(db_engine, pages=(("extracted", text),))
+    principal = AuthenticatedPrincipal(user=UserModel(id=source.owner_id), session=UserSessionModel())
+
+    def provider(model, **kwargs):
+        if kwargs["schema_name"] == "query_understanding":
+            payload = {
+                "goals": ["fact_retrieval"],
+                "requested_fields": [{
+                    "name": "Amount", "description": "The reported amount.", "value_type": "decimal",
+                    "unit": "USD",
+                }],
+                "entities": [], "document_type_hints": [], "category_hints": [],
+                "document_references": [], "document_requirements": [], "search_terms": ["amount"],
+                "filters": [], "temporal_constraints": [], "aggregations": [], "comparison": None,
+                "group_by": [], "sort_by": [], "record_subject": None,
+                "record_grain": "reported_per_version", "coverage": "targeted",
+                "output_format": "table", "requested_limit": None, "ambiguities": [],
+            }
+        else:
+            assert kwargs["schema_name"] == "research_extraction"
+            anchor = {"source_id": 1, "quote": text, "occurrence": None}
+            payload = {"records": [{
+                "anchor": anchor, "boundary_uncertain": False, "cells": [{
+                    "field_id": 1, "status": "found", "values": [{
+                        "raw": "USD 42.10", **anchor,
+                    }],
+                }],
+            }], "membership": [], "more_records": False}
+        return model.model_validate_json(json.dumps(payload))
+
+    monkeypatch.setattr(llm_client, "request_model", provider)
+    outcome = answer_question(ResearchQueryRequest(
+        question="What is the reported amount?", document_ids=(source.document_id,),
+    ), principal=principal)
+    assert outcome.answer.status == "complete" and outcome.answer.provider_calls == 0
+    citation, = outcome.answer.citations
+    assert citation.version_id == source.version_id
+    assert citation.page_number == 1 and citation.quote == text
+    assert outcome.answer.records[0].cells[0].candidates[0].normalized.value == "42.10"
+
+    with Session(db_engine) as session:
+        page = session.scalar(select(ExtractedPageModel).where(
+            ExtractedPageModel.version_id == source.version_id,
+        ))
+        page.extracted_text = "Pump P-4 | Amount: USD 99.00."
+        session.commit()
+    stale = generate_research_answer(outcome.plan, outcome.research_result, principal=principal)
+    assert stale.status == "unavailable" and stale.error.code == "source_changed"
+    assert stale.citations == stale.records == ()
+
+
+def test_research_api_reads_profile_and_historical_page_with_real_owner_scope(db_engine, monkeypatch):
+    from document_agent.api import app
+    from document_agent.db.intelligence_repository import (
+        claim_intelligence_job, get_version_intelligence, schedule_intelligence_backfill,
+    )
+    from document_agent.processing import llm_client
+    from document_agent.processing.intelligence_worker import process_intelligence_job
+
+    text = "🚀 Stock reference AX-7/04."
+    historical = _phase3_version(db_engine, pages=(("extracted", text),))
+    latest = _phase3_version(db_engine, owner_id=historical.owner_id, document_id=historical.document_id,
+                             pages=(("extracted", "Current stock reference ZX-8."),))
+    outsider = _phase3_version(db_engine, pages=(("extracted", "Another owner's stock."),))
+
+    def login_headers(owner_id):
+        token = secrets.token_urlsafe(32)
+        with Session(db_engine) as session:
+            session.add(UserSessionModel(
+                user_id=owner_id, token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            ))
+            session.commit()
+        return {"Authorization": f"Bearer {token}"}
+
+    owner_headers, other_headers = login_headers(historical.owner_id), login_headers(outsider.owner_id)
+    _phase3_mock_model(monkeypatch)
+    schedule_intelligence_backfill(owner_id=historical.owner_id, limit=1, dry_run=False)
+    lease = timedelta(seconds=30)
+    claim = claim_intelligence_job(lease_duration=lease, max_attempts=3)
+    assert claim.request == historical
+    assert process_intelligence_job(claim, lease_duration=lease, max_attempts=3)
+    assert get_version_intelligence(historical).profile.coverage.status == "complete"
+
+    calls = []
+
+    def model_response(model, **kwargs):
+        task = kwargs["schema_name"]
+        calls.append(task)
+        if task == "answer_associations":
+            data = kwargs["data"]
+            item, = data["items"]
+            assert item["association"] == "Part reference"
+            assert item["literal_or_verdict"] == "AX-7/04"
+            assert data["quotes"][item["quote"]] == text
+            return model.model_validate({
+                "items": ({"reference": item["reference"], "verdict": "supported", "shared_literal": None},),
+            })
+        assert task == "query_understanding"
+        return model.model_validate_json(json.dumps({
+            "goals": ["fact_retrieval"], "record_subject": None,
+            "requested_fields": [{"name": "Part reference", "description": "The reported part reference.",
+                                  "value_type": "identifier", "unit": None}],
+            "entities": [], "document_type_hints": [], "category_hints": [], "document_references": [],
+            "document_requirements": [], "search_terms": ["part reference"], "filters": [],
+            "temporal_constraints": [], "aggregations": [], "comparison": None, "group_by": [],
+            "sort_by": [], "record_grain": "reported_per_version", "coverage": "targeted",
+            "output_format": "table", "requested_limit": None, "ambiguities": [],
+        }))
+
+    monkeypatch.setattr(llm_client, "request_model", model_response)
+    with TestClient(app) as client:
+        submit = client.post("/documents/research", headers=owner_headers, json={
+            "question": "What part reference is reported?",
+            "pinned_versions": [{"document_id": historical.document_id, "version_id": historical.version_id}],
+        })
+        assert submit.status_code == 202, submit.text
+        path = submit.headers["Location"]
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            status = client.get(path, headers=owner_headers).json()
+            if status["state"] not in {"queued", "running"}:
+                break
+            time.sleep(0.02)
+        assert status["state"] == "completed", status
+        result = client.get(f"{path}/results", headers=owner_headers)
+        assert result.status_code == 200, result.text
+        payload = result.json()
+        assert status["answer_status"] == payload["status"] == "complete"
+        record, = payload["records"]
+        assert record["version_id"] == historical.version_id
+        cell, = record["cells"]
+        value, = cell["candidates"]
+        assert cell["status"] == "found"
+        assert value["normalized"] == {"kind": "identifier", "value": "AX-7/04", "unit": None}
+        citation, = payload["citations"]
+        assert citation["version_id"] == historical.version_id and citation["quote"] == text
+        assert calls == ["query_understanding", "answer_associations"]
+        evidence = f"{path}/citations/{citation['evidence_id']}"
+        assert client.get(evidence, headers=owner_headers).json()["text"] == text
+        assert client.get(evidence, headers=other_headers).status_code == 404
+        pages = f"/documents/{historical.document_id}/versions"
+        assert client.get(f"{pages}/{latest.version_id}/pages/1", headers=owner_headers).json()["text"].endswith("ZX-8.")
+        assert client.get(f"{pages}/{historical.version_id}/pages/1", headers=other_headers).status_code == 404
+        assert client.get(f"{pages}/{outsider.version_id}/pages/1", headers=owner_headers).status_code == 404
+
+        with Session(db_engine) as session:
+            page = session.scalar(select(ExtractedPageModel).where(ExtractedPageModel.version_id == historical.version_id))
+            page.extracted_text = "The previously cited content was changed."
+            session.commit()
+        assert client.get(evidence, headers=owner_headers).status_code == 409

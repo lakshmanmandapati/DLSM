@@ -6,7 +6,7 @@ from io import StringIO
 from unittest.mock import patch
 
 from main import main
-from document_agent.importer import ImportOutcome
+from document_agent.documents.importer import ImportOutcome
 
 
 class CliTests(unittest.TestCase):
@@ -33,7 +33,9 @@ class CliTests(unittest.TestCase):
             "notes.txt",
             "Imported as document ID 4.",
         )
-        with patch("main.import_files", return_value=[outcome]) as import_batch:
+        with patch(
+            "document_agent.cli.import_files", return_value=[outcome]
+        ) as import_batch:
             with redirect_stdout(output):
                 main(["import", "notes.txt"])
 

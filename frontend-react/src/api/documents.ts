@@ -1,5 +1,6 @@
 import type {
   DocumentDetail,
+  DocumentAnswerResponse,
   DocumentFileType,
   DocumentSummary,
   ExtractedPagesResponse,
@@ -12,6 +13,17 @@ export interface ListDocumentsParams {
   fileType?: DocumentFileType
   limit?: number
   signal?: AbortSignal
+}
+
+export function askDocuments(
+  token: string,
+  question: string,
+): Promise<DocumentAnswerResponse> {
+  return apiRequest<DocumentAnswerResponse>('/documents/ask', {
+    method: 'POST',
+    token,
+    body: { question },
+  })
 }
 
 export function listDocuments(

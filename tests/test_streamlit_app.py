@@ -9,13 +9,13 @@ from uuid import uuid4
 import httpx
 from streamlit.testing.v1 import AppTest
 
-from document_agent.api_client import (
+from document_agent.api.client import (
     APIAuthenticationError,
     APIClientConfigurationError,
     APIClientError,
     DocumentAPIClient,
 )
-import document_agent.api_client as api_client_module
+import document_agent.api.client as api_client_module
 
 
 def _click_button(app: AppTest, label: str) -> None:

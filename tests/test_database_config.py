@@ -2,7 +2,7 @@
 
 import pytest
 
-from document_agent.database import (
+from document_agent.db.database import (
     DatabaseConfigurationError,
     database_name,
     database_url,

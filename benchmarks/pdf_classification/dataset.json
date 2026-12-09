@@ -1,0 +1,124 @@
+{
+  "dataset_id": "pdf-page-classification-synthetic",
+  "dataset_version": 1,
+  "description": "Deterministic synthetic PDF pages for method-routing evaluation.",
+  "pages": [
+    {
+      "document_id": "native-digital",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "native_digital",
+      "expected_classification": "NATIVE",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Native PDF text object without image objects."
+    },
+    {
+      "document_id": "short-heading",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "short_heading",
+      "expected_classification": "NATIVE",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Short native PDF heading."
+    },
+    {
+      "document_id": "digital-photo",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "digital_photo",
+      "expected_classification": "NATIVE",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Native caption plus non-text raster illustration."
+    },
+    {
+      "document_id": "digital-diagram",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "digital_diagram",
+      "expected_classification": "NATIVE",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Native caption plus geometric raster diagram."
+    },
+    {
+      "document_id": "scanned-page",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "scanned_page",
+      "expected_classification": "OCR",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Text is rasterized; no native text layer."
+    },
+    {
+      "document_id": "mixed-page",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "mixed_page",
+      "expected_classification": "OCR",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Native heading plus image-based page text."
+    },
+    {
+      "document_id": "ambiguous-image",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "ambiguous_image",
+      "expected_classification": "OCR",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Native caption plus faint image content with uncertain text status."
+    },
+    {
+      "document_id": "blank-page",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "blank_page",
+      "expected_classification": "SKIP",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Uniform blank PDF page."
+    },
+    {
+      "document_id": "faint-scan",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "faint_scan",
+      "expected_classification": "OCR",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Faint raster text with no native text layer."
+    },
+    {
+      "document_id": "mixed-multipage",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "native_digital",
+      "expected_classification": "NATIVE",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "First page: native text."
+    },
+    {
+      "document_id": "mixed-multipage",
+      "page_number": 2,
+      "source_type": "synthetic",
+      "fixture_id": "scanned_page",
+      "expected_classification": "OCR",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Second page: rasterized text."
+    },
+    {
+      "document_id": "mixed-multipage",
+      "page_number": 3,
+      "source_type": "synthetic",
+      "fixture_id": "blank_page",
+      "expected_classification": "SKIP",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Third page: uniform blank page."
+    },
+    {
+      "document_id": "unreadable-document",
+      "page_number": 1,
+      "source_type": "synthetic",
+      "fixture_id": "corrupt_pdf",
+      "expected_classification": "FAILURE",
+      "reference_verification_status": "synthetic_fixture_verified",
+      "label_basis": "Deterministic invalid PDF bytes."
+    }
+  ]
+}

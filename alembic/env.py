@@ -1,12 +1,13 @@
 from logging.config import fileConfig
 
 from alembic import context
-from document_agent.database import get_engine
-from document_agent.db_models import Base
+from document_agent.db.database import get_engine
+from document_agent.db.db_models import Base
 
 
 config = context.config
-if config.config_file_name is not None:
+# Preserve the caller's logging when it supplies the migration connection.
+if config.config_file_name is not None and config.attributes.get("connection") is None:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata

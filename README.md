@@ -1,9 +1,10 @@
 # Document Library Management System
 
-A Python application for maintaining a catalogue of document metadata. It
-provides an interactive command-line interface, a Streamlit dashboard, and a
-FastAPI service backed by the same catalogue functions. PostgreSQL stores
-catalogue metadata; managed document files remain in local storage.
+A document library with page-level PDF extraction, OCR, and question
+answering. React and Streamlit use the FastAPI service. The terminal CLI
+shares its catalogue and import operations. PostgreSQL stores catalogue
+metadata, processing jobs, and extracted text. The original files live in
+local managed storage.
 
 ## Technology
 
@@ -22,66 +23,32 @@ catalogue metadata; managed document files remain in local storage.
 ```text
 document-library/
 ├── document_agent/
-│   ├── __init__.py
-│   ├── api.py
-│   ├── api_client.py
-│   ├── auth.py
-│   ├── catalogue.py
-│   ├── content_preview.py
-│   ├── database.py
-│   ├── db_commands.py
-│   ├── db_models.py
-│   ├── file_storage.py
-│   ├── importer.py
-│   ├── json_migration.py
-│   ├── models.py
-│   ├── oop_examples.py
-│   ├── page_extractor.py
-│   ├── postgres_catalogue.py
-│   ├── psycopg_examples.py
-│   ├── readers.py
-│   ├── sqlalchemy_examples.py
-│   ├── sql_examples.sql
-│   ├── stage3_examples.py
-│   └── worker.py
-├── alembic/
-│   ├── env.py
-│   └── versions/
-│       ├── 0001_initial_schema.py
-│       ├── 0002_document_description.py
-│       ├── 0003_users_and_ownership.py
-│       ├── 0004_processing_jobs.py
-│       ├── 0005_processing_retry_schedule.py
-│       └── 0006_owner_document_numbers.py
-├── frontend/
-│   └── app.py
-├── tests/
-│   ├── test_catalogue.py
-│   ├── test_api.py
-│   ├── test_auth.py
-│   ├── test_cli.py
-│   ├── test_database_config.py
-│   ├── test_models.py
-│   ├── test_oop_examples.py
-│   ├── test_page_extractor.py
-│   ├── test_postgres.py
-│   ├── test_stage3_imports.py
-│   └── test_streamlit_app.py
-├── main.py
-├── .gitignore
-├── .env.example
-├── .python-version
-├── alembic.ini
-├── pyproject.toml
-├── uv.lock
-└── README.md
+│   ├── api/                 FastAPI routes and Streamlit API client
+│   ├── auth/                Accounts and sessions
+│   ├── db/                  PostgreSQL models, queries, and admin commands
+│   ├── documents/           Catalogue, readers, import, and managed storage
+│   ├── ocr/                 Tesseract recognition and image preparation
+│   ├── processing/          Page extraction, worker, retrieval, and answers
+│   ├── cli.py               Terminal interface
+│   └── ocr_engine.py         Compatibility imports for the OCR package
+├── frontend-react/          React application
+├── frontend/                Streamlit application
+├── alembic/                 PostgreSQL migrations
+├── tests/                   Application and integration tests
+├── scripts/                 Benchmark runners
+├── benchmarks/              Fixtures and benchmark results
+├── docs/                    Development commands and OCR guidance
+├── python_fundamental/      Python and SQL exercises and their unit tests
+├── incoming/                Local input files, ignored by Git
+├── data/                    Local managed document files, ignored by Git
+├── main.py                  Root CLI launcher
+├── alembic.ini              Migration configuration
+├── pyproject.toml           Python project and test configuration
+└── uv.lock                  Locked Python dependencies
 ```
 
-`document_agent/catalogue.py` owns the shared catalogue API.
-`document_agent/postgres_catalogue.py` and `document_agent/db_models.py` provide
-its PostgreSQL implementation. `document_agent/readers.py` reads supported
-formats, while `document_agent/importer.py` validates, copies, and records
-files. Both interfaces call those shared operations.
+See the [development commands](docs/commands.md) for common tasks and the
+[Python fundamentals guide](python_fundamental/README.md) for the exercises.
 
 ## Prerequisites
 
@@ -160,7 +127,7 @@ database names are separately configurable with `POSTGRES_DEV_DATABASE` and
 Check the connection and verify the PostgreSQL version, role, and database:
 
 ```bash
-DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.db_commands check
+DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.db.db_commands check
 ```
 
 Apply the migrations to the development database and inspect their status:
@@ -169,24 +136,16 @@ Apply the migrations to the development database and inspect their status:
 DOCUMENT_LIBRARY_ENV=development uv run alembic upgrade head
 DOCUMENT_LIBRARY_ENV=development uv run alembic current
 uv run alembic history
-uv run python -m document_agent.db_commands seed-samples
+uv run python -m document_agent.db.db_commands seed-samples
 ```
 
 Alembic is the normal schema setup path; do not use the DDL examples in
-`document_agent/sql_examples.sql` to initialize the application database.
+`python_fundamental/sql_examples.sql` to initialize the application database.
 Create future revisions with
 `uv run alembic revision --autogenerate -m "describe change"`, review the
 generated migration, then apply it with `uv run alembic upgrade head`.
 
 ## Run the application
-
-Run the educational examples:
-
-```bash
-uv run python -m document_agent.models
-uv run python -m document_agent.oop_examples
-uv run python -m document_agent.stage3_examples
-```
 
 Run the interactive CLI menu:
 
@@ -211,12 +170,25 @@ uv run streamlit run frontend/app.py
 Start the FastAPI service:
 
 ```bash
-DOCUMENT_LIBRARY_ENV=development uv run uvicorn document_agent.api:app --reload
+DOCUMENT_LIBRARY_ENV=development uv run uvicorn document_agent.api:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
 Open `http://127.0.0.1:8000/docs` for Swagger UI or
 `http://127.0.0.1:8000/redoc` for ReDoc. The API uses the same catalogue,
 database, readers, importer, and managed storage as the CLI and Streamlit.
+
+With FastAPI running, install the React dependencies and start its dev server:
+
+```bash
+npm --prefix frontend-react ci
+npm --prefix frontend-react run dev
+```
+
+The Vite dev server forwards `/api` requests to FastAPI on port 8000. The
+Document Intelligence page starts authenticated research runs and displays
+progress, validated results, and exact-version citations. Research runs are
+retained in the API process for up to 30 minutes. See the
+[research operations and deployment commands](docs/commands.md#run-document-intelligence-research).
 
 Run all tests, including the existing `unittest` tests, against the test
 database:
@@ -227,25 +199,15 @@ DOCUMENT_LIBRARY_ENV=test uv run pytest
 
 ## Current features
 
-- Import TXT, Markdown (`.md`), CSV, and selectable-text PDF files.
+- Import TXT, Markdown (`.md`), CSV, and PDFs, including scanned PDFs.
 - Automatically assign unique IDs and persist records across application
   restarts.
 - List all documents and inspect a document by ID.
 - Use the same catalogue operations from the CLI, Streamlit, and API.
 - Insert the original three sample records with the `seed-samples` command.
-- Explore dictionary, regular class, and dataclass representations by running
-  `uv run python -m document_agent.models`.
-- Compare shared mutable list defaults with independent lists created using
-  `None` checks and dataclass `default_factory`.
-- Explore instance, class, and static methods and a module-level function in
-  `document_agent.models`.
-- Read/import TXT, Markdown, CSV, and selectable-text PDF files.
 - Store copied documents under `data/documents/` and metadata in PostgreSQL.
 - Detect identical content by SHA-256 and preserve separate files with
   different content even when their names match.
-- Learn about properties, identity/equality, reader abstractions, composition,
-  protocols, inheritance, and Python file-handling concepts in the educational
-  modules.
 
 Put CLI source files in `incoming/`; imports are copied, and the originals are
 left unchanged. Streamlit uploads use the same import service and temporary
@@ -261,16 +223,15 @@ they are not stored in PostgreSQL.
 The existing PDF reader keeps selectable text from nonblank pages and reports
 when no selectable text is available. Imports accept valid scanned PDFs without
 running OCR; authenticated API uploads queue them for background extraction.
-`document_agent.page_extractor` returns page-oriented results and OCRs only
-pages without usable selectable text. Image formats are unsupported. The reader
-and importer examples do not add a production import pipeline to the OOP
-teaching module.
+The upload accepts PDFs and supported text formats. Image files can be
+processed as scans embedded in a PDF.
 
 ## Stage 8 Part 2 page extraction
 
-`document_agent.page_extractor.extract_document_pages()` returns one result per
-PDF page, numbered from 1. It keeps selectable text as-is and uses pypdfium2
-and pytesseract to render and OCR only pages without usable selectable text.
+`extract_document_pages()` in `document_agent/processing/page_extractor.py`
+returns one result per PDF page, numbered from 1. Digital pages use native
+text. Scanned, mixed, and ambiguous pages use PDFium rendering and Tesseract
+OCR. The classifier skips confidently blank pages and flags unreadable pages.
 TXT, Markdown, and CSV inputs use the existing readers and return one logical
 page. OCR, rendering, and unreadable-page failures are reported in the affected
 page result without stopping extraction of other pages. Tesseract must be
@@ -296,15 +257,21 @@ a configured number of jobs:
 
 ```bash
 DOCUMENT_PROCESSING_MAX_ATTEMPTS=3 DOCUMENT_LIBRARY_ENV=development \
-  uv run python -m document_agent.worker
-DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.worker --once
-DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.worker \
+  uv run python -m document_agent.processing.worker
+DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.processing.worker --once
+DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.processing.worker \
   --poll-interval 5 --max-jobs 25 --lease-seconds 300
-uv run python -m document_agent.worker --help
+uv run python -m document_agent.processing.worker --help
 ```
 
 The worker uses PostgreSQL directly and does not require a separate queue
 service.
+
+The intelligent OCR integration is experimental and disabled by default. Set
+`INTELLIGENT_OCR_ENABLED=true` in the local `.env` file to select it for PDF
+pages that need OCR; set it to `false` to use the legacy Tesseract fallback.
+Restart the worker after changing this setting because an already-running
+process does not reload its environment.
 
 ## Stage 8 Part 5 processing visibility
 
@@ -381,12 +348,6 @@ The fixtures verify the selected database is `document_library_test` before
 applying migrations or writing test records. No development-database migration
 or data change is part of Stage 6.
 
-Stage 2's dictionary, class, dataclass, reader abstraction, and inheritance
-examples remain available through `document_agent.models` and
-`document_agent.oop_examples`. Stage 3's real readers live in
-`document_agent.readers`; the sample readers in the OOP module remain
-educational only.
-
 ## Stage 4 database schema
 
 Alembic creates one relational schema shared by Psycopg and SQLAlchemy:
@@ -408,37 +369,12 @@ The JSON migration command preserves document IDs and managed-file paths,
 verifies imported rows, and leaves `data/catalogue.json` untouched as a backup:
 
 ```bash
-DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.db_commands migrate-json
+DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.db.db_commands migrate-json
 ```
 
 Run it again safely to verify idempotence. Confirm the printed verification
 before archiving or removing the backup manually. Existing managed files are
 validated and remain in `data/documents/`.
-
-## Psycopg and SQLAlchemy learning examples
-
-Psycopg 3 examples use context-managed connections/cursors and `%s`
-parameters. They demonstrate one-row and multi-row reads, inserts, updates,
-commits, a deliberately failed constraint write, rollback, and verification
-from a fresh connection:
-
-```bash
-DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.db_commands check
-DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.db_commands rollback-demo
-```
-
-`document_agent.psycopg_examples.find_document()` and
-`document_agent.sqlalchemy_examples.lookup_document()` perform the same
-document lookup using direct SQL and the ORM. SQLAlchemy uses a pooled engine
-and short-lived sessions; `session_scope()` rolls back failures and always
-closes the session.
-
-Review `document_agent/sql_examples.sql` for table relationships, constraints,
-CRUD, filtering, ordering, joins, grouping, counts by collection, and a
-`ROW_NUMBER()` CTE for each document's latest version. Execute selected query
-examples against the migrated database; do not run the whole script as
-application setup. Its DDL is instructional and Alembic remains the schema
-management mechanism.
 
 ## Tests and database separation
 
@@ -466,7 +402,26 @@ The API is defined in `document_agent/api.py` and exposes:
   (`TXT`, `PDF`, `CSV`, or `MD`) and a `limit` from 1 to 100.
 - `GET /documents/{document_id}` to inspect metadata, version history, and a
   bounded content preview.
+- `POST /documents/search` with `{"question": "..."}` to search extracted page
+  text for keywords in the authenticated user's latest document versions.
+- `POST /documents/ask` with `{"question": "..."}` to generate a grounded answer
+  from retrieved page passages using Groq.
 - `POST /documents/upload` to upload one file as multipart form field `file`.
+
+Document search ignores common question words, ranks matching passages by the
+number of distinct search terms found, and returns at most 10 passages of up to
+500 characters. Only pages with `extracted` or `ocr_extracted` status are
+searched. An empty `results` list is accompanied by
+`"insufficient_evidence": true`. This is keyword retrieval, not generated or
+semantic question answering.
+
+Grounded answers use the Groq SDK. Set `GROQ_API_KEY`, `GROQ_MODEL`, and the
+[shared Groq allowance](docs/commands.md#configure-the-shared-groq-allowance)
+in the local `.env` file. The default model is `openai/gpt-oss-20b`. If retrieval
+returns no passages, the API reports insufficient evidence without contacting
+Groq. Sources in responses are copied from retrieval results, not generated by
+the model. Provider timeouts, rate limits, and failures return sanitized
+responses.
 
 Authenticated document responses include a per-owner `owner_document_number`
 displayed in the interface as “Document No.” The `id` field remains the
@@ -491,6 +446,14 @@ curl -H 'Authorization: Bearer <access-token>' \
   'http://127.0.0.1:8000/documents?file_type=PDF&limit=10'
 curl -H 'Authorization: Bearer <access-token>' \
   'http://127.0.0.1:8000/documents/1'
+curl -H 'Authorization: Bearer <access-token>' \
+  -H 'Content-Type: application/json' \
+  --data '{"question":"What was the annual revenue?"}' \
+  http://127.0.0.1:8000/documents/search
+curl -H 'Authorization: Bearer <access-token>' \
+  -H 'Content-Type: application/json' \
+  --data '{"question":"What was the annual revenue?"}' \
+  http://127.0.0.1:8000/documents/ask
 curl -H 'Authorization: Bearer <access-token>' \
   -F 'file=@incoming/meeting-notes.txt' \
   http://127.0.0.1:8000/documents/upload

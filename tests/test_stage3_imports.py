@@ -9,16 +9,16 @@ import pytest
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-from document_agent.catalogue import CatalogueError, load_documents
-from document_agent.content_preview import read_document_preview
-from document_agent.file_storage import StorageError, copy_into_storage
-from document_agent.importer import (
+from document_agent.documents.catalogue import CatalogueError, load_documents
+from document_agent.documents.content_preview import read_document_preview
+from document_agent.documents.file_storage import StorageError, copy_into_storage
+from document_agent.documents.importer import (
     DocumentImportError,
     import_file,
     import_files,
     import_uploaded_file,
 )
-from document_agent.readers import (
+from document_agent.documents.readers import (
     CSVReader,
     PDFReader,
     ReaderError,
@@ -475,7 +475,7 @@ def test_failed_catalogue_write_removes_new_unreferenced_copy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import document_agent.importer as importer
+    import document_agent.documents.importer as importer
 
     import_dir, storage_dir, catalogue_path = _paths(tmp_path)
     source = import_dir / "failed-write.txt"
@@ -501,7 +501,7 @@ def test_failed_catalogue_write_preserves_a_referenced_copy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import document_agent.importer as importer
+    import document_agent.documents.importer as importer
 
     import_dir, storage_dir, catalogue_path = _paths(tmp_path)
     source = import_dir / "referenced.txt"

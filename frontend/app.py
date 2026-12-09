@@ -2,7 +2,7 @@
 
 import streamlit as st
 
-from document_agent.api_client import (
+from document_agent.api.client import (
     APIAuthenticationError,
     APIClientError,
     DocumentAPIClient,

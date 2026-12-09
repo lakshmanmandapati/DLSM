@@ -76,6 +76,19 @@ export interface UploadResult {
   document: DocumentSummary
 }
 
+export interface DocumentAnswerSource {
+  document_id: number
+  document_name: string
+  page_number: number
+  passage: string
+}
+
+export interface DocumentAnswerResponse {
+  answer: string | null
+  insufficient_evidence: boolean
+  sources: DocumentAnswerSource[]
+}
+
 export interface ApiErrorPayload {
   detail?: string
 }
