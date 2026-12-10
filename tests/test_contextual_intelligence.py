@@ -14,7 +14,7 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
-from groq import APIStatusError
+from tests.provider_errors import APIStatusError
 from pydantic import ValidationError
 from sqlalchemy.dialects import postgresql
 
@@ -42,6 +42,12 @@ REQUEST = DocumentProfileRequest(owner_id=7, document_id=12, version_id=17)
 CLAIM = repository.IntelligenceClaim(REQUEST, "synthetic-token", 1, 2.5)
 LEASE = timedelta(seconds=30)
 TEXT = "Stock reference AX-7/04. Synthetic source evidence."
+
+
+def test_intelligence_retry_limit_defaults_to_five(monkeypatch):
+    monkeypatch.delenv(intelligence_worker.MAX_ATTEMPTS_VARIABLE, raising=False)
+
+    assert intelligence_worker.configured_intelligence_attempts() == 5
 
 
 def _profile() -> DocumentIntelligenceProfile:
@@ -260,7 +266,7 @@ def test_worker_requires_explicit_backfill_apply(monkeypatch, capsys) -> None:
 def test_provider_boundaries_distinguish_permanent_errors_and_count_dispatches(
     monkeypatch, status, expected,
 ) -> None:
-    request = httpx.Request("POST", "https://api.groq.com/")
+    request = httpx.Request("POST", "https://api.gemini.com/")
     failure = APIStatusError(
         "synthetic provider failure", body=None, response=httpx.Response(status, request=request),
     )
@@ -271,8 +277,8 @@ def test_provider_boundaries_distinguish_permanent_errors_and_count_dispatches(
             create=Mock(side_effect=failure),
         )))
 
-    monkeypatch.setattr(llm_client, "Groq", client)
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic")
+    monkeypatch.setattr(llm_client, "Gemini", client)
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic")
     with llm_client.count_provider_requests() as tally, pytest.raises(expected) as error:
         llm_client.request_structured(
             system_prompt="A prompt", data={}, schema_name="synthetic",
@@ -289,7 +295,10 @@ def test_migration_ddl_renders_without_connecting_to_postgres(monkeypatch) -> No
     revision = revisions.get_revision("0007_document_intelligence")
     assert revision.revision == "0007_document_intelligence"
     assert revision.down_revision == "0006_owner_document_numbers"
-    assert revisions.get_revision(revisions.get_current_head()).down_revision == revision.revision
+    head = revisions.get_revision(revisions.get_current_head())
+    assert head.revision == "0011_research_continuations"
+    assert head.down_revision == "0010_durable_research_runs"
+    assert revisions.get_revision(head.down_revision).down_revision == "0009_verified_knowledge"
     output = StringIO()
     migration = MigrationContext.configure(
         dialect_name="postgresql", opts={"as_sql": True, "output_buffer": output},
@@ -308,6 +317,19 @@ def test_migration_ddl_renders_without_connecting_to_postgres(monkeypatch) -> No
     revision.module.downgrade()
     assert "DROP TABLE document_intelligence" in output.getvalue()
     assert "DROP TABLE extracted_pages" not in output.getvalue()
+
+    output.truncate(0)
+    output.seek(0)
+    verified = revisions.get_revision("0009_verified_knowledge")
+    monkeypatch.setattr(verified.module, "op", Operations(migration))
+    verified.module.upgrade()
+    assert "CREATE TABLE verified_knowledge" in output.getvalue()
+    assert "FOREIGN KEY(version_id) REFERENCES versions (id) ON DELETE CASCADE" in output.getvalue()
+    output.truncate(0)
+    output.seek(0)
+    monkeypatch.setattr(head.module, "op", Operations(migration))
+    head.module.upgrade()
+    assert "research_continuations" in output.getvalue()
 
 
 def test_expired_lease_recovery_requeues_or_fails_at_the_attempt_limit(monkeypatch):
@@ -360,7 +382,7 @@ def test_worker_recovery_uses_real_transport_failure_classification(
     def pages(*args, **kwargs):
         yield OwnedVersionPages(1, iter((PersistedPage(1, "extracted", TEXT),)))
 
-    request = httpx.Request("POST", "https://api.groq.com/")
+    request = httpx.Request("POST", "https://api.gemini.com/")
     failure = APIStatusError(
         "synthetic", response=httpx.Response(status, request=request, headers={"Retry-After": "90"}),
         body={"error": {"code": "json_validate_failed"}} if status == 400 else {},
@@ -371,8 +393,8 @@ def test_worker_recovery_uses_real_transport_failure_classification(
     def client(**kwargs):
         yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic")
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic")
+    monkeypatch.setattr(llm_client, "Gemini", client)
     monkeypatch.setattr(understanding, "open_owned_version_pages", pages)
     fail = Mock(return_value=True)
     publish = Mock()
@@ -381,9 +403,9 @@ def test_worker_recovery_uses_real_transport_failure_classification(
     assert not intelligence_worker.process_intelligence_job(CLAIM, lease_duration=LEASE, max_attempts=3)
     publish.assert_not_called()
     assert create.call_count == 1
-    expected = {429: "rate_limit", 503: "provider", 401: "configuration", 400: "invalid_response"}
+    expected = {429: "rate_limit", 503: "provider", 401: "configuration", 400: "provider_rejected"}
     assert fail.call_args.kwargs["reason"] == expected[status]
-    assert fail.call_args.kwargs["retryable"] == (status != 401)
+    assert fail.call_args.kwargs["retryable"] == (status not in {400, 401})
     if status in {429, 503}:
         assert 89 < fail.call_args.kwargs["retry_after"].total_seconds() <= 90
     else:
@@ -555,9 +577,9 @@ def test_extraction_claim_deferral_publication_and_reuse_with_shared_transport(m
 
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(provider_quota, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    monkeypatch.setenv("GROQ_LOCAL_RPM", "1")
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic")
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setenv("GEMINI_LOCAL_RPM", "1")
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic")
+    monkeypatch.setattr(llm_client, "Gemini", client)
     assert generate_grounded_answer("What is in the inventory?", []).insufficient_evidence
 
     session.execute.side_effect = [SimpleNamespace(rowcount=1)]

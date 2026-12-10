@@ -16,7 +16,9 @@ RunStatus = Literal[
 Completeness = Literal["complete", "partial", "unverified", "not_applicable"]
 IssueCode = Literal[
     "invalid_plan", "unauthorized", "invalid_continuation", "scope_changed", "source_changed",
-    "storage", "provider_timeout", "provider_rate_limit", "provider_deferred", "provider_unavailable",
+    "storage", "provider_timeout", "provider_rate_limit", "provider_deferred", "provider_cooldown",
+    "provider_unavailable", "provider_configuration",
+    "provider_budget",
     "invalid_extraction", "unavailable_content", "invalid_evidence", "unsupported_value",
     "ambiguous_record", "unresolved_reference", "unresolved_membership",
     "classification_unknown",
@@ -144,6 +146,7 @@ class ResearchStatistics(ProfileModel):
     pages: int
     provider_calls: int
     provider_deferred: int = 0
+    retry_after_seconds: int | None = Field(default=None, ge=0, le=31_536_000)
     proposed_records: int = 0
     accepted_records: int = 0
     evidence_rejections: int = 0

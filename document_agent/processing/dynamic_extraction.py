@@ -129,6 +129,21 @@ def _request_bytes(plan: ResearchPlan, slices: tuple[PageSlice, ...]) -> int:
     return len((_SYSTEM_PROMPT + payload).encode()) + _response_format_bytes()
 
 
+def _fits(plan: ResearchPlan, slices: tuple[PageSlice, ...]) -> bool:
+    payload = json.dumps(_data(plan, slices), ensure_ascii=False)
+    serialized = _SYSTEM_PROMPT + payload + json.dumps(llm_client.structured_response_format(
+        _SCHEMA_NAME, llm_client._provider_schema(ExtractionResponse.model_json_schema()),
+    ))
+    if _request_bytes(plan, slices) > plan.budget.max_input_bytes_per_call:
+        return False
+    try:
+        capacity = llm_client.configured_input_capacity(plan.budget.max_completion_tokens_per_call)
+    except llm_client.LLMConfigurationError:
+        # The transport reports the configuration error before SDK dispatch.
+        return True
+    return capacity is None or llm_client.estimate_input_tokens(serialized) <= capacity
+
+
 def trim_slice(page: PageSlice, length: int) -> PageSlice:
     return replace(page, text=page.text[:length], after=(page.text[length:] + page.after)[:2])
 
@@ -137,7 +152,7 @@ def fitting_slices(plan: ResearchPlan, slices: tuple[PageSlice, ...]) -> tuple[P
     """Preserve canonical offsets while packing a conservative UTF-8 byte budget."""
     selected: tuple[PageSlice, ...] = ()
     for page in slices:
-        if _request_bytes(plan, (*selected, page)) <= plan.budget.max_input_bytes_per_call:
+        if _fits(plan, (*selected, page)):
             selected += (page,)
             continue
         if selected:
@@ -145,7 +160,7 @@ def fitting_slices(plan: ResearchPlan, slices: tuple[PageSlice, ...]) -> tuple[P
         low, high = 0, len(page.text)
         while low < high:
             middle = (low + high + 1) // 2
-            if _request_bytes(plan, (trim_slice(page, middle),)) <= plan.budget.max_input_bytes_per_call:
+            if _fits(plan, (trim_slice(page, middle),)):
                 low = middle
             else:
                 high = middle - 1
@@ -164,7 +179,7 @@ def add_context(
     plan: ResearchPlan, slices: tuple[PageSlice, ...], tail: PageSlice,
 ) -> tuple[PageSlice, ...]:
     combined = (tail, *slices)
-    return combined if _request_bytes(plan, combined) <= plan.budget.max_input_bytes_per_call else slices
+    return combined if _fits(plan, combined) else slices
 
 
 def _anchor(

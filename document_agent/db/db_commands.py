@@ -56,10 +56,6 @@ def main(argv: list[str] | None = None) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="Show PostgreSQL version, role, and database")
     commands.add_parser("seed-samples", help="Insert the three sample documents")
-    commands.add_parser(
-        "rollback-demo",
-        help="Run the Psycopg transaction rollback exercise",
-    )
     migration = commands.add_parser(
         "migrate-json",
         help="Copy the existing JSON catalogue into PostgreSQL",
@@ -79,13 +75,6 @@ def main(argv: list[str] | None = None) -> None:
             parser.exit(2, f"Database connection failed: {error}\n")
         for label, value in connection_info.items():
             print(f"{label}: {value}")
-    elif args.command == "rollback-demo":
-        from python_fundamental.psycopg_examples import demonstrate_rollback
-
-        if demonstrate_rollback():
-            print("Rollback verified: the first write was not retained.")
-        else:
-            print("Rollback verification failed.")
     elif args.command == "seed-samples":
         print(f"Inserted {_seed_samples()} sample records.")
     else:

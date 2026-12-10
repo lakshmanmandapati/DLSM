@@ -19,7 +19,8 @@ ContinuationState = Literal["not_needed", "available", "expired", "unavailable",
 AnswerErrorCode = Literal[
     "invalid_result", "unauthorized", "scope_changed", "source_changed", "storage",
     "research_failed", "invalid_continuation", "provider_timeout", "provider_rate_limit", "provider_deferred",
-    "provider_unavailable",
+    "provider_cooldown",
+    "provider_unavailable", "provider_budget", "provider_configuration",
     "invalid_provider_response", "answer_budget", "planning_failed",
 ]
 Limitation = Literal[
@@ -107,6 +108,7 @@ class AnswerEvent(ResearchEvent):
 class AnswerError(ProfileModel):
     code: AnswerErrorCode
     retryable: bool = False
+    retry_after_seconds: int | None = Field(default=None, ge=0, le=31_536_000)
 
 
 class AnswerResult(ProfileModel):

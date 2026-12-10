@@ -311,7 +311,7 @@ def test_later_permanent_extraction_failure_keeps_supported_answer(workspace):
     result = research.execute_research(p, principal=OWNER)
     answer = generate_research_answer(p, result, principal=OWNER)
     assert answer.status == "partial" and answer.execution == "failed"
-    assert answer.error.code == "provider_unavailable"
+    assert answer.error.code == "provider_configuration"
     assert answer.answer_text and answer.provider_calls == 0
     assert {record.version_id for record in answer.records} == {11}
     assert {span.version_id for span in answer.citations} == {11}
@@ -569,7 +569,7 @@ def test_source_changes_during_claim_review_invalidate_answer(workspace):
     assert answer.citations == answer.claims == ()
 
 
-def test_malformed_claim_review_uses_shared_groq_transport_and_withholds_claims(workspace, monkeypatch):
+def test_malformed_claim_review_uses_shared_gemini_transport_and_withholds_claims(workspace, monkeypatch):
     from contextlib import contextmanager
 
     p = plan(understanding(
@@ -580,7 +580,7 @@ def test_malformed_claim_review_uses_shared_groq_transport_and_withholds_claims(
     result = research.execute_research(p, principal=OWNER)
     # Restore the shared transport beneath the research mock and replace only the SDK boundary.
     monkeypatch.setattr(llm_client, "request_model", _SHARED_REQUEST_MODEL)
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic-answer-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-answer-key")
     requests = []
 
     @contextmanager
@@ -605,7 +605,7 @@ def test_malformed_claim_review_uses_shared_groq_transport_and_withholds_claims(
 
         yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-    monkeypatch.setattr(llm_client, "Groq", sdk)
+    monkeypatch.setattr(llm_client, "Gemini", sdk)
     answer = generate_research_answer(p, result, principal=OWNER)
     assert answer.status == "unavailable" and answer.error.code == "invalid_provider_response"
     assert not answer.answer_text and not answer.claims and not answer.citations

@@ -259,7 +259,7 @@ def test_exhaustive_continuation_counts_every_record_before_display_limits(libra
     assert ResearchResult.model_validate_json(terminal.model_dump_json()) == terminal
 
 
-def test_catalogue_count_enumerates_beyond_ranked_limits_and_skips_groq(library, provider):
+def test_catalogue_count_enumerates_beyond_ranked_limits_and_skips_gemini(library, provider):
     library.data = {(i, i + 100): ([None], f"Document {i}") for i in range(1, 26)}
     intent = understanding(
         primary_intent="counting", secondary_intents=["document_discovery"], requested_fields=[],
@@ -592,6 +592,95 @@ def test_structured_profile_reuse_revalidates_type_and_quote(library, provider, 
         assert len(library.page_calls) == 1  # The canonical quote only.
 
 
+def test_exhaustive_invoice_listing_reuses_current_per_version_profiles(library, provider):
+    from document_agent.processing.document_profile import (
+        Classification, DocumentIntelligenceProfile, KeyFact, PageCoverage, ProcessingCoverage, SourceEvidence,
+    )
+
+    rows = (
+        (1, 11, "GST-1800/26-27", "Invoice Number"),
+        (2, 22, "GST-1796/26-27", "Invoice No."),
+        (3, 33, "SE/JW/26-27/460", "Invoice Number"),
+    )
+    library.data.clear()
+    for document_id, version_id, number, label in rows:
+        text = f"Invoice No. {number}"
+        library.data[(document_id, version_id)] = ([text], f"Invoice {document_id}.pdf")
+        evidence = SourceEvidence(
+            document_id=document_id, version_id=version_id, page_number=1, quote=text,
+            start_offset=0, end_offset=len(text),
+        )
+        profile = DocumentIntelligenceProfile(
+            document_id=document_id, version_id=version_id, source_fingerprint="a" * 64,
+            coverage=ProcessingCoverage(
+                status="complete", total_pages=1, budget_limited=(), failures=(),
+                page_ranges=(PageCoverage(start_page=1, end_page=1, status="examined"),),
+            ), classification=Classification(status="unknown", category=None, document_type=None),
+            classification_candidates=(), title=None, purpose=None, context=None, summary=None,
+            languages=(), topics=(), entities=(), available_information=(), sections=(),
+            key_facts=(KeyFact(label=label, value=number, evidence=evidence),), supporting_evidence=(evidence,),
+        )
+        library.profiles[(document_id, version_id)] = SimpleNamespace(
+            freshness="current", status="completed", profile=profile,
+        )
+    intent = understanding(
+        primary_intent="listing", secondary_intents=[], requested_fields=[field("invoice_numbers", "identifier")],
+        aggregations=[], record_subject=None, completeness="exhaustive", record_grain="reported_per_version",
+        output={"format": "list", "requested_limit": None},
+    )
+    p = plan(intent, question="List out the all the Invoice Numbers")
+
+    result = execute_research(p, principal=OWNER)
+
+    assert p.strategy == "exhaustive"
+    assert result.status == "completed"
+    assert {record.cells[0].candidates[0].normalized.value for record in result.records} == {
+        "GST-1800/26-27", "GST-1796/26-27", "SE/JW/26-27/460",
+    }
+    assert result.coverage.records == "complete"
+    assert result.coverage.fields == "complete"
+    assert result.coverage.fully_examined_pages == 3
+    assert result.coverage.partially_examined_pages == 0
+    assert len(provider.calls) == 0
+    assert len(library.profile_calls) == 3
+
+
+def test_exhaustive_identifier_listing_accepts_fully_checked_documents_without_value(library, provider):
+    from document_agent.processing.document_profile import (
+        Classification, DocumentIntelligenceProfile, PageCoverage, ProcessingCoverage,
+    )
+
+    library.data = {
+        (1, 11): (["Invoice No. INV-17"], "Invoice.pdf"),
+        (2, 22): (["Annual report with no invoice identifier."], "Annual Report.pdf"),
+    }
+    library.profiles[(2, 22)] = SimpleNamespace(
+        freshness="current", status="completed", profile=DocumentIntelligenceProfile(
+            document_id=2, version_id=22, source_fingerprint="b" * 64,
+            coverage=ProcessingCoverage(
+                status="complete", total_pages=1, budget_limited=(), failures=(),
+                page_ranges=(PageCoverage(start_page=1, end_page=1, status="examined"),),
+            ), classification=Classification(status="unknown", category=None, document_type=None),
+            classification_candidates=(), title=None, purpose=None, context=None, summary=None,
+            languages=(), topics=(), entities=(), available_information=(), sections=(),
+            key_facts=(), supporting_evidence=(),
+        ),
+    )
+    intent = understanding(
+        primary_intent="listing", secondary_intents=[], requested_fields=[field("invoice number", "identifier")],
+        aggregations=[], record_subject=None, completeness="exhaustive", record_grain="reported_per_version",
+        output={"format": "list", "requested_limit": None},
+    )
+    p = plan(intent, question="List all invoice numbers")
+
+    result = execute_research(p, principal=OWNER)
+
+    assert result.status == "completed"
+    assert result.coverage.records == "complete"
+    assert result.coverage.fields == "complete"
+    assert [record.cells[0].candidates[0].raw for record in result.records] == ["INV-17"]
+
+
 def test_classification_listing_evaluates_entire_scope_and_shows_unknowns(library, provider):
     from document_agent.processing.document_profile import Classification
 
@@ -786,7 +875,7 @@ def test_incompatible_plan_never_dispatches_research(library, provider):
     assert not library.page_calls and not provider.calls and not library.manifest_calls
 
 
-def test_extraction_uses_shared_strict_groq_transport(monkeypatch, library):
+def test_extraction_uses_shared_strict_gemini_transport(monkeypatch, library):
 
     requests = []
 
@@ -808,9 +897,9 @@ def test_extraction_uses_shared_strict_groq_transport(monkeypatch, library):
 
         yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic-key")
-    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setattr(llm_client, "Gemini", client)
     target = ResearchTarget(document_id=1, version_id=11, name="North.txt")
     text = "Item A: USD 0.10."
     extracted = extract_information(
@@ -834,7 +923,7 @@ def test_permanent_provider_failure_is_not_reported_as_budget_exhaustion(library
     result = execute_research(plan(), principal=OWNER)
     assert result.status == "failed" and result.continuation is None
     assert result.budget_exhaustion == ()
-    assert result.issues[-1].code == "provider_unavailable"
+    assert result.issues[-1].code == "provider_configuration"
 
 
 def test_contextual_priority_reorders_only_the_current_manifest_page(library, provider):
@@ -905,8 +994,8 @@ def test_local_admission_deferral_does_not_charge_or_examine_research_cursor(
     library, monkeypatch,
 ):
     # Use the real request boundary so local deferral can exercise dispatch accounting.
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic")
-    monkeypatch.setenv("GROQ_LOCAL_RPM", "1")
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic")
+    monkeypatch.setenv("GEMINI_LOCAL_RPM", "1")
     llm_client._QUOTA.cooldown(20)
     p = plan(targets=(SelectedVersion(document_id=1, version_id=11),))
     first = execute_research(p, principal=OWNER)
@@ -914,7 +1003,7 @@ def test_local_admission_deferral_does_not_charge_or_examine_research_cursor(
     assert first.statistics.provider_calls == 0
     assert first.statistics.provider_deferred == 1
     assert first.coverage.fully_examined_pages == 0
-    assert first.issues[-1].code == "provider_deferred"
+    assert first.issues[-1].code == "provider_cooldown"
 
     llm_client._QUOTA._cooldown_until = time.monotonic() - 1
 
@@ -931,11 +1020,37 @@ def test_local_admission_deferral_does_not_charge_or_examine_research_cursor(
 
         yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setattr(llm_client, "Gemini", client)
     second = execute_research(p, principal=OWNER, continuation=first.continuation)
     assert second.statistics.provider_calls == 1
     assert second.statistics.reused_source_reads == 1
     assert second.coverage.fully_examined_pages >= 1
+
+
+def test_internal_research_cursor_round_trips_as_allow_listed_json():
+    from collections import deque
+
+    from document_agent.processing.research_state_codec import decode_state, encode_state
+
+    state = research._Run(plan(), "source-plan-fingerprint")
+    state.ceilings = (3, 33)
+    state.seal = ManifestSeal(3, 33, 2, 2, 2, 12345)
+    state.selection = (SelectedVersion(document_id=1, version_id=11),)
+    target = ResearchTarget(document_id=1, version_id=11, name="Register.txt")
+    state.pending = deque((target,))
+    state.ranked[(1, 11)] = {1, 3}
+    state.documents[(1, 11)] = research._Document(
+        target, stamp=SourceStamp(2, 2, 99), pages={1: "ACK-123"},
+    )
+
+    restored = decode_state(encode_state(state))
+    assert isinstance(restored, research._Run)
+    assert restored.plan == state.plan and restored.ceilings == (3, 33)
+    assert restored.seal == state.seal and restored.selection == state.selection
+    assert list(restored.pending) == list(state.pending)
+    assert restored.ranked == {(1, 11): {1, 3}}
+    assert restored.documents[(1, 11)].pages == {1: "ACK-123"}
+    assert restored.documents[(1, 11)].stamp == state.documents[(1, 11)].stamp
 
 
 def test_transient_server_failure_keeps_validated_records_and_resumes_unfinished_document(

@@ -36,6 +36,7 @@ from document_agent.auth import (
     revoke_session,
 )
 from document_agent.processing.answer_generation import (
+    AnswerGenerationBudgetError,
     AnswerGenerationConfigurationError,
     AnswerGenerationProviderError,
     AnswerGenerationRateLimitError,
@@ -257,7 +258,7 @@ async def _lifespan(application: FastAPI):
         with suppress(asyncio.CancelledError):
             await maintenance
         await asyncio.to_thread(coordinator.close)
-        application.state.research_coordinator = ResearchCoordinator()
+        application.state.research_coordinator = ResearchCoordinator(durable=True)
 
 
 app = FastAPI(
@@ -266,7 +267,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=_lifespan,
 )
-app.state.research_coordinator = ResearchCoordinator()
+app.state.research_coordinator = ResearchCoordinator(durable=True)
 app.include_router(research_router(get_current_principal))
 
 
@@ -522,19 +523,24 @@ def ask_documents(
             detail="Grounded answer generation is not configured.",
         ) from None
     except AnswerGenerationTimeoutError:
-        logger.warning("Groq answer-generation request timed out.")
+        logger.warning("Gemini answer-generation request timed out.")
         raise HTTPException(
             status_code=504,
             detail="Grounded answer generation timed out.",
         ) from None
+    except AnswerGenerationBudgetError:
+        raise HTTPException(
+            status_code=422,
+            detail="Grounded answer request exceeds the configured model budget.",
+        ) from None
     except AnswerGenerationRateLimitError:
-        logger.warning("Groq answer-generation rate limit reached.")
+        logger.warning("Gemini answer-generation rate limit reached.")
         raise HTTPException(
             status_code=503,
             detail="Grounded answer generation is temporarily rate-limited.",
         ) from None
     except AnswerGenerationProviderError:
-        logger.error("Groq answer-generation provider request failed.")
+        logger.error("Gemini answer-generation provider request failed.")
         raise HTTPException(
             status_code=502,
             detail="Grounded answer provider request failed.",

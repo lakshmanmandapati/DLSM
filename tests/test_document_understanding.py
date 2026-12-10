@@ -1,4 +1,4 @@
-"""Offline tests for profiling, canonical evidence, and the shared Groq boundary."""
+"""Offline tests for profiling, canonical evidence, and the shared Gemini boundary."""
 
 import json
 from collections.abc import Iterator
@@ -9,13 +9,14 @@ from unittest.mock import MagicMock, Mock
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from groq import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
+from tests.provider_errors import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 from pydantic import ValidationError
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import SQLAlchemyError
 
 from document_agent.db import postgres_catalogue
-from document_agent.processing import llm_client
+from document_agent.processing import llm_client, provider_quota
+from document_agent.processing import document_understanding
 from document_agent.processing.document_profile import (
     DocumentIntelligenceProfile,
     DocumentProfileRequest,
@@ -91,9 +92,9 @@ def provider(monkeypatch: pytest.MonkeyPatch, source: SimpleNamespace) -> Simple
         provider.configs.append(kwargs)
         yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic-key-never-sent")
-    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key-never-sent")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setattr(llm_client, "Gemini", client)
     return provider
 
 
@@ -161,6 +162,45 @@ def test_semantic_classification_of_heterogeneous_text(
     for obj in [schema["schema"], *schema["schema"]["$defs"].values()]:
         assert obj["additionalProperties"] is False
         assert set(obj["required"]) == set(obj["properties"])
+
+
+def test_oversized_multi_page_profile_batch_splits_without_losing_pages(source, provider, monkeypatch):
+    pages = [(1, "extracted", "First synthetic page."), (2, "extracted", "Second synthetic page.")]
+    source.rows = _rows(*pages)
+    provider.replies = [_response(), _response()]
+    schema = llm_client._provider_schema(document_understanding.BatchUnderstanding.model_json_schema())
+    response_format = llm_client.structured_response_format("document_understanding", schema)
+
+    def estimate(items):
+        payload = {"pages": [{"page_number": number, "text": text} for number, _, text in items]}
+        return provider_quota.estimate_chat_input_tokens(
+            document_understanding._SYSTEM_PROMPT,
+            json.dumps(payload, ensure_ascii=False),
+            json.dumps(response_format, ensure_ascii=False),
+            model="gemini-3.5-flash-lite",
+        )
+
+    single = max(estimate((item,)) for item in pages)
+    combined = estimate(pages)
+    assert combined > single
+    limit = single + MAX_COMPLETION_TOKENS
+    monkeypatch.setenv("GEMINI_LOCAL_TPM", str(limit))
+
+    class SyntheticAdmission:
+        def reserve(self, prompt, completion, **kwargs):
+            if prompt + completion > limit:
+                return None, "oversized_tpm", 0
+            return provider_quota.Reservation(prompt, completion, prompt + completion), None, 0
+
+        def settle(self, reservation, **kwargs):
+            pass
+
+    monkeypatch.setattr(llm_client, "_QUOTA", SyntheticAdmission())
+    profile = understand_document(REQUEST)
+    assert profile.coverage.status == "complete"
+    assert len(provider.requests) == 2
+    assert [json.loads(call["messages"][1]["content"])["pages"][0]["page_number"]
+            for call in provider.requests] == [1, 2]
 
 
 def test_canonical_evidence_and_json_round_trip(source, provider) -> None:
@@ -232,11 +272,42 @@ def test_rejects_invalid_batches(source, provider, bad_response, reason) -> None
 
     profile = understand_document(REQUEST)
 
-    assert profile.coverage.status == "failed"
     assert profile.coverage.failures[0].reason == reason
-    assert profile.coverage.page_ranges[0].status == "unprocessed"
-    assert profile.classification.status == "unknown"
+    if reason == "invalid_evidence":
+        assert profile.coverage.status == "partial"
+        assert profile.coverage.page_ranges[0].status == "examined"
+        assert profile.classification.status == "identified"
+    else:
+        assert profile.coverage.status == "failed"
+        assert profile.coverage.page_ranges[0].status == "unprocessed"
+        assert profile.classification.status == "unknown"
     assert profile.key_facts == ()
+
+
+def test_unverified_evidence_is_dropped_without_losing_verified_batch_data(source, provider) -> None:
+    source.rows = _rows((1, "extracted", "Balance: 20.50."))
+    provider.replies = [_response(
+        summary="A balance is listed.",
+        key_facts=[
+            {"label": "Balance", "value": "20.50",
+             "evidence": {"page_number": 1, "quote": "Balance: 20.50."}},
+            {"label": "Reference", "value": "AB-999",
+             "evidence": {"page_number": 1, "quote": "Balance: 20.50."}},
+        ],
+        supporting_quotes=[
+            {"page_number": 1, "quote": "Balance: 20.50."},
+            {"page_number": 1, "quote": "Text not present in the source."},
+        ],
+    )]
+
+    profile = understand_document(REQUEST)
+
+    assert profile.coverage.status == "partial"
+    assert profile.coverage.page_ranges[0].status == "examined"
+    assert profile.coverage.failures[0].reason == "invalid_evidence"
+    assert profile.summary == "A balance is listed."
+    assert [fact.value for fact in profile.key_facts] == ["20.50"]
+    assert [quote.quote for quote in profile.supporting_evidence] == ["Balance: 20.50."]
 
 
 @pytest.mark.parametrize("value", ["20", "20.50", "200", "2026", "006", "ZZZZ", "5"])
@@ -296,7 +367,7 @@ def test_catalogue_error_is_redacted_and_prevents_provider_call(source, provider
         (((1, "unreadable", None), (2, "extracted", None)), ["unreadable", "blank"]),
     ],
 )
-def test_no_usable_content_skips_groq(source, provider, pages, statuses) -> None:
+def test_no_usable_content_skips_gemini(source, provider, pages, statuses) -> None:
     source.rows = _rows(*pages)
 
     profile = understand_document(REQUEST)
@@ -425,7 +496,7 @@ def test_failed_batch_after_success_yields_partial_coverage(source, provider) ->
 
     assert profile.coverage.status == "partial"
     assert [(span.end_page, span.status) for span in profile.coverage.page_ranges] == [
-        (MAX_BATCH_PAGES, "examined"), (MAX_BATCH_PAGES + 1, "unprocessed")
+        (MAX_BATCH_PAGES + 1, "examined"),
     ]
     assert profile.coverage.failures[0].reason == "invalid_evidence"
     assert profile.summary == "A schedule is listed."
@@ -444,10 +515,10 @@ def test_failed_batch_after_success_yields_partial_coverage(source, provider) ->
 def test_provider_failures_are_explicit_and_redacted(
     source, provider, monkeypatch, caplog, failure, reason,
 ) -> None:
-    request = httpx.Request("POST", "https://api.groq.com/")
+    request = httpx.Request("POST", "https://api.gemini.com/")
     source.rows = _rows((1, "extracted", "Private synthetic document text."))
     if failure == "missing key":
-        monkeypatch.delenv("GROQ_API_KEY")
+        monkeypatch.delenv("GEMINI_API_KEY")
     elif failure is APITimeoutError:
         provider.replies = [failure(request)]
     elif failure is APIConnectionError:
@@ -479,6 +550,21 @@ def test_budget_guard_prevents_an_oversized_request(provider) -> None:
     assert provider.configs == []
 
 
+def test_single_excerpt_can_be_split_to_fit_a_smaller_input_allowance() -> None:
+    from document_agent.processing.document_understanding import _Batch, _Excerpt, _split_batch
+
+    original = _Excerpt(3, 120, "first part\nsecond part", "..", "!!")
+    pieces = _split_batch(_Batch(excerpts=[original]))
+
+    assert pieces is not None
+    left, right = (piece.excerpts[0] for piece in pieces)
+    assert left.start_offset == original.start_offset
+    assert right.start_offset == left.start_offset + len(left.text)
+    assert left.text + right.text == original.text
+    assert left.after == right.text[:2]
+    assert right.before == left.text[-2:]
+
+
 def test_existing_ask_route_uses_shared_transport(monkeypatch, provider) -> None:
     from document_agent.api import application as api
 
@@ -491,7 +577,7 @@ def test_existing_ask_route_uses_shared_transport(monkeypatch, provider) -> None
     provider.replies = [
         {"answer": "Tuesday at 10:00.", "insufficient_evidence": False},
         {"answer": "discarded", "insufficient_evidence": True},
-        APITimeoutError(httpx.Request("POST", "https://api.groq.com/")),
+        APITimeoutError(httpx.Request("POST", "https://api.gemini.com/")),
         {"malformed": True},
     ]
     with TestClient(api.app) as client:
@@ -547,7 +633,7 @@ def test_local_wait_reuses_validated_batches_in_same_claim(source, provider, mon
 
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(provider_quota, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    monkeypatch.setenv("GROQ_LOCAL_RPM", "1")
+    monkeypatch.setenv("GEMINI_LOCAL_RPM", "1")
     source.rows = _rows(*[(index, "extracted", f"Page {index}") for index in range(1, MAX_BATCH_PAGES + 2)])
     provider.replies = [_response(summary="First summary"), _response(summary="Second summary")]
 

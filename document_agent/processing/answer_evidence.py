@@ -263,7 +263,8 @@ def validate_evidence(
     # Do not restart providers for a batch already interrupted by its provider.
     can_check = not (
         result.status == "continuation_required" and result.presentation == "preview"
-        and any(issue.code in {"provider_timeout", "provider_rate_limit", "provider_deferred", "provider_unavailable"}
+        and any(issue.code in {"provider_timeout", "provider_rate_limit", "provider_deferred",
+                               "provider_cooldown", "provider_unavailable"}
                 for issue in result.issues)
     )
     reviewed, semantic_rejected, limited, errors = _association_review(

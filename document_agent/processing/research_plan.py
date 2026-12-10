@@ -14,6 +14,7 @@ from document_agent.db.postgres_catalogue import (
 )
 from document_agent.processing import llm_client
 from document_agent.processing.contextual_index import normalize_index_value
+from document_agent.processing.field_semantics import normalize_field_label
 from document_agent.processing.document_profile import DocumentProfileRequest, ProfileModel
 from document_agent.processing.research_activity import check_research_cancelled, report_research_activity
 from document_agent.processing.query_understanding import (
@@ -44,7 +45,8 @@ Operation = Literal[
 ]
 PlanningFailure = Literal[
     "invalid_scope", "scope_unavailable", "configuration", "timeout", "rate_limit", "admission_deferred",
-    "provider", "invalid_response", "planning_budget", "invalid_plan",
+    "provider_cooldown",
+    "provider", "invalid_response", "planning_budget", "provider_budget", "invalid_plan",
 ]
 _FULL_SCOPE = {"exhaustive", "complete_aggregation"}
 
@@ -52,9 +54,12 @@ _FULL_SCOPE = {"exhaustive", "complete_aggregation"}
 class ResearchPlanningError(RuntimeError):
     """Controlled failure with no raw provider, document, or database details."""
 
-    def __init__(self, reason: PlanningFailure, *, retryable: bool = False) -> None:
+    def __init__(
+        self, reason: PlanningFailure, *, retryable: bool = False, retry_after: float | None = None,
+    ) -> None:
         self.reason = reason
         self.retryable = retryable
+        self.retry_after = retry_after
         super().__init__(f"Could not plan research ({reason}).")
 
 
@@ -284,6 +289,10 @@ def _steps(strategy: Strategy | None, understanding: QueryUnderstanding) -> tupl
         add("resolve_document_references")
     if strategy == "structured" or classification_lookup(understanding) or (
         strategy == "targeted" and targeted_scalar_lookup(understanding)
+    ) or (
+        strategy == "exhaustive"
+        and understanding.record_grain == "reported_per_version"
+        and bool(understanding.requested_fields)
     ):
         add("read_version_profiles")
     if strategy != "targeted" and not _catalogue_only(understanding, strategy):
@@ -460,7 +469,7 @@ def _structured_sources(
 ) -> tuple[StructuredSource, ...]:
     if _clarifications(understanding) or not _structured_eligible(scope, understanding):
         return ()
-    fields = {normalize_index_value(field.name) for field in understanding.requested_fields}
+    fields = {normalize_field_label(field.name) for field in understanding.requested_fields}
     sources = []
     try:
         with session_scope() as session:
@@ -481,7 +490,7 @@ def _structured_sources(
                     return ()
                 literals: dict[str, set[str]] = {field: set() for field in fields}
                 for fact in profile.key_facts:
-                    label = normalize_index_value(fact.label)
+                    label = normalize_field_label(fact.label)
                     if label in literals:
                         literals[label].add(fact.value)
                 if any(len(values) != 1 for values in literals.values()):
@@ -500,9 +509,11 @@ _PROVIDER_FAILURES: tuple[tuple[type[llm_client.LLMError], PlanningFailure], ...
     (llm_client.LLMConfigurationError, "configuration"),
     (llm_client.LLMAuthenticationError, "configuration"),
     (llm_client.LLMTimeoutError, "timeout"),
+    (llm_client.LLMProviderCooldown, "provider_cooldown"),
     (llm_client.LLMAdmissionDeferred, "admission_deferred"),
     (llm_client.LLMRateLimitError, "rate_limit"),
     (llm_client.LLMResponseError, "invalid_response"),
+    (llm_client.LLMQuotaExceededError, "provider_budget"),
     (llm_client.LLMInputLimitError, "planning_budget"),
     (llm_client.LLMOutputLimitError, "planning_budget"),
 )
@@ -540,6 +551,9 @@ def plan_research(request: ResearchQueryRequest, *, principal: AuthenticatedPrin
         )
     except llm_client.LLMError as error:
         reason = next((label for kind, label in _PROVIDER_FAILURES if isinstance(error, kind)), "provider")
-        raise ResearchPlanningError(reason, retryable=llm_client.is_transient_provider_error(error)) from None
+        raise ResearchPlanningError(
+            reason, retryable=llm_client.is_transient_provider_error(error),
+            retry_after=getattr(error, "retry_after", None),
+        ) from None
     except (ValidationError, ValueError):
         raise ResearchPlanningError("invalid_plan") from None

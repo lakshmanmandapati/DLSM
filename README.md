@@ -20,7 +20,7 @@ versions and pages.
 - Builds structured document profiles in a separate intelligence worker and
   supports research across documents, collections, versions, and extracted
   pages. Research results are validated and cite their source pages.
-- Offers keyword search and Groq-powered grounded answers, with source passages
+- Offers keyword search and Gemini-powered grounded answers, with source passages
   returned alongside answers.
 - Detects duplicate content per account and keeps historical document
   versions.
@@ -62,7 +62,7 @@ lists, and inspects documents.
 - Node.js and npm for the React app
 - PostgreSQL (the project is configured and documented for PostgreSQL 18)
 - Tesseract OCR for scanned-page extraction
-- A Groq API key for generated answers and document intelligence
+- A Gemini API key for generated answers and document intelligence
 
 ## Setup
 
@@ -76,7 +76,7 @@ cp .env.example .env
 
 Edit `.env` with your PostgreSQL connection values. Keep the separate
 development and test databases configured as `POSTGRES_DEV_DATABASE` and
-`POSTGRES_TEST_DATABASE`. Set `GROQ_API_KEY` and, if needed, `GROQ_MODEL` for
+`POSTGRES_TEST_DATABASE`. Set `GEMINI_API_KEY` and, if needed, `GEMINI_MODEL` for
 model-backed features. `.env.example` contains placeholders; keep real
 credentials in the ignored `.env` file.
 
@@ -106,7 +106,7 @@ brew install tesseract
 tesseract --version
 ```
 
-For detailed PostgreSQL setup, Groq quota coordination, worker operation,
+For detailed PostgreSQL setup, Gemini quota coordination, worker operation,
 research limits, and OCR guidance, see [Development commands](docs/commands.md)
 and [OCR notes](docs/ocr.md).
 
@@ -131,7 +131,7 @@ worker builds or refreshes structured profiles for extracted versions. Use
 `--once`, `--max-jobs`, and `--help` to control worker runs. Research runs in
 the API process and does not require a separate research worker.
 
-Optional local interfaces:
+Run the CLI or Streamlit interface when needed:
 
 ```bash
 uv run python main.py
@@ -160,8 +160,43 @@ The main settings are documented in `.env.example`:
 | `DOCUMENT_PROCESSING_MAX_ATTEMPTS` | Extraction worker retry limit shared by worker processes. |
 | `DOCUMENT_INTELLIGENCE_MAX_ATTEMPTS` | Intelligence worker retry limit shared by worker processes. |
 | `INTELLIGENT_OCR_ENABLED` | Enables the optional intelligent OCR integration; disabled by default. |
-| `GROQ_API_KEY`, `GROQ_MODEL` | Provider credentials and model for generated answers and intelligence. |
-| `GROQ_SHARED_*`, `GROQ_QUOTA_SCOPE` | Shared PostgreSQL-coordinated Groq request and token allowances. |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Provider credentials and model for generated answers and intelligence. |
+| `GEMINI_SHARED_*`, `GEMINI_QUOTA_SCOPE` | Shared PostgreSQL-coordinated Gemini request and token allowances. Set an actual positive `ITPM`, `TPM`, or `TPD` allowance before model requests. |
+
+Only configured quota dimensions are enforced. Set request and output limits to
+the account's actual allowances when available; zero means that dimension is
+unknown to the local admission check. Oversized requests are rejected before
+provider dispatch, while temporary capacity shortages can be retried on the
+same research run. Query understanding allows 1,536 completion tokens, research
+extraction 2,048, document profiling 4,096, answer generation 1,024, and answer
+association review 1,536.
+Research request payloads are bounded to 8,192 serialized bytes per call, then
+source windows are shortened at safe UTF-8 boundaries when needed. Estimated
+tokens are checked separately against configured provider allowances, with a
+25% reserve margin plus 32 framing tokens. A request that cannot fit an empty
+configured quota window returns a permanent provider-budget error. Temporary
+exhaustion schedules a bounded retry in the current API
+process while preserving the research cursor and validated work. Completed
+research batches checkpoint their typed execution cursor, request, activity, and
+validated result state in PostgreSQL. A restart resumes from the latest completed
+checkpoint; work in the batch interrupted by the restart is retried from that
+checkpoint. Cancellation and the 30-minute run deadline bound that wait.
+
+For GPT-OSS token estimates, install dependencies and prepare the tokenizer
+vocabulary during setup, while network access is available:
+
+```bash
+uv sync --locked
+TIKTOKEN_CACHE_DIR="$HOME/.cache/data-gym" uv run python -c 'import tiktoken; print(tiktoken.get_encoding("o200k_harmony").name)'
+```
+
+This prints `o200k_harmony` and caches its `o200k_base.tiktoken` vocabulary in
+`~/.cache/data-gym/`. Set `TIKTOKEN_CACHE_DIR=~/.cache/data-gym` in the
+application environment so requests find the same prepared resource. Requests
+only open that resource; they do not download it. If it is unavailable, admission
+falls back to the offline heuristic. Local Harmony estimates include the schema,
+a 25% reserve margin and 32 framing tokens, but do not reproduce Gemini's
+server-side serialization exactly.
 
 For remote API URLs, use HTTPS. HTTP is accepted only for localhost or a
 loopback IP during local development.

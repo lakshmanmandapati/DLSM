@@ -1,6 +1,8 @@
 """Compose internal answers from reauthorized research and accepted evidence."""
 
 import hashlib
+import logging
+from math import ceil
 import re
 import time
 from dataclasses import dataclass, field
@@ -45,8 +47,11 @@ _MAX_SYNTHESIS_SPANS = 24
 _MAX_CALCULATION_SPANS = 16
 _RECHECK_RESERVE_SECONDS = 3
 _STORAGE_ERRORS = (SQLAlchemyError, DatabaseConfigurationError, PostgresCatalogueError, CatalogueError)
+logger = logging.getLogger(__name__)
 _TERMINAL_ISSUES = {
-    "storage", "provider_timeout", "provider_rate_limit", "provider_deferred", "provider_unavailable",
+    "storage", "provider_timeout", "provider_rate_limit", "provider_deferred", "provider_cooldown",
+    "provider_unavailable", "provider_configuration",
+    "provider_budget",
     "invalid_extraction", "invalid_continuation",
 }
 _EXACT_TOKEN = re.compile(r"(?:[$€£¥₹][ \t]*)?[+−-]?\w+(?:[.,:/-]\w+)*[%‰]?")
@@ -82,11 +87,18 @@ class _Processing:
 
     def provider_failure(self, error: llm_client.LLMError) -> None:
         retryable = False
-        if isinstance(error, (llm_client.LLMDeadlineError, llm_client.LLMInputLimitError, llm_client.LLMOutputLimitError)):
+        if isinstance(error, llm_client.LLMConfigurationError):
+            code = "provider_configuration"
+        elif isinstance(error, llm_client.LLMQuotaExceededError):
+            code = "provider_budget"
+            self.limit("answer_budget")
+        elif isinstance(error, (llm_client.LLMDeadlineError, llm_client.LLMInputLimitError, llm_client.LLMOutputLimitError)):
             code = "answer_budget"
             self.limit("answer_budget")
         elif isinstance(error, llm_client.LLMTimeoutError):
             code, retryable = "provider_timeout", True
+        elif isinstance(error, llm_client.LLMProviderCooldown):
+            code, retryable = "provider_cooldown", True
         elif isinstance(error, llm_client.LLMAdmissionDeferred):
             code, retryable = "provider_deferred", True
         elif isinstance(error, llm_client.LLMRateLimitError):
@@ -96,7 +108,11 @@ class _Processing:
         else:
             code = "provider_unavailable"
             retryable = llm_client.is_transient_provider_error(error)
-        self.semantic_error = AnswerError(code=code, retryable=retryable)
+        retry_after = getattr(error, "retry_after", None)
+        self.semantic_error = AnswerError(
+            code=code, retryable=retryable,
+            retry_after_seconds=min(31_536_000, ceil(retry_after)) if retry_after is not None else None,
+        )
 
 
 class _Citations:
@@ -564,10 +580,12 @@ def generate_research_answer(
                 code="invalid_provider_response" if issue.code == "invalid_extraction" else issue.code,
                 retryable=issue.retryable,
             )
-    if processing.semantic_error is None and any(
-        issue.code == "provider_unavailable" and not issue.retryable for issue in result.issues
-    ):
-        processing.semantic_error = AnswerError(code="provider_unavailable")
+    if processing.semantic_error is None:
+        permanent = next((issue.code for issue in result.issues
+                          if issue.code in {"provider_unavailable", "provider_configuration", "provider_budget"}
+                          and not issue.retryable), None)
+        if permanent is not None:
+            processing.semantic_error = AnswerError(code=permanent)
     tools = ResearchTools(plan.scope, processing.deadline)
     try:
         issue = recheck_research_snapshot(snapshot, tools)
@@ -620,6 +638,24 @@ def generate_research_answer(
         issue = recheck_research_snapshot(snapshot, tools)
         if issue is not None:
             return _failure(issue, processing, result=result)
+        if hasattr(tools, "publish_knowledge"):
+            stamps = dict(snapshot.stamps)
+            targets = {target_key(target): target for target in snapshot.manifest}
+            for key, stamp in stamps.items():
+                records_for_version = tuple(record for record in checked.records
+                                            if (record.document_id, record.version_id) == key
+                                            and record.identity == "anchored"
+                                            and any(cell.status == "found" for cell in record.cells))
+                if records_for_version and key in targets:
+                    try:
+                        tools.publish_knowledge(
+                            targets[key], stamp, plan.understanding.requested_fields, records_for_version,
+                            grain=plan.understanding.record_grain,
+                            coverage_complete=key in snapshot.source_complete,
+                            unresolved_fields=result.unresolved_fields,
+                        )
+                    except _STORAGE_ERRORS:
+                        logger.warning("Verified knowledge publication unavailable")
     except ResearchDeadline:
         return _failure("answer_budget", processing, result=result, retryable=True)
     except _STORAGE_ERRORS:
@@ -743,14 +779,23 @@ def answer_question(request: ResearchQueryRequest, *, principal: AuthenticatedPr
     except ResearchPlanningError as error:
         mapping = {
             "invalid_scope": "unauthorized", "scope_unavailable": "storage",
-            "configuration": "provider_unavailable", "timeout": "provider_timeout",
-            "rate_limit": "provider_rate_limit", "admission_deferred": "provider_deferred", "provider": "provider_unavailable",
+            "configuration": "provider_configuration", "timeout": "provider_timeout",
+            "rate_limit": "provider_rate_limit", "admission_deferred": "provider_deferred",
+            "provider_cooldown": "provider_cooldown", "provider": "provider_unavailable",
             "invalid_response": "invalid_provider_response", "planning_budget": "answer_budget",
+            "provider_budget": "provider_budget",
         }
-        return ResearchAnswer(None, None, _failure(
+        answer = _failure(
             mapping.get(error.reason, "planning_failed"), _Processing(),
             retryable=error.retryable or error.reason in {"timeout", "rate_limit", "scope_unavailable"},
-        ))
+        )
+        if error.retry_after is not None and answer.error is not None:
+            answer = answer.model_copy(update={
+                "error": answer.error.model_copy(update={
+                    "retry_after_seconds": min(31_536_000, ceil(error.retry_after)),
+                }),
+            })
+        return ResearchAnswer(None, None, answer)
     return _answer_batch(plan, principal)
 
 

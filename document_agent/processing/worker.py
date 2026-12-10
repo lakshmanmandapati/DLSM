@@ -29,6 +29,7 @@ from document_agent.db.intelligence_repository import (
 )
 from document_agent.documents.file_storage import STORAGE_DIR, StorageError, resolve_import_path
 from document_agent.processing.intelligence_worker import (
+    DEFAULT_INTELLIGENCE_ATTEMPTS,
     MAX_ATTEMPTS_VARIABLE,
     configured_intelligence_attempts,
     run_intelligence_worker,
@@ -558,7 +559,8 @@ def build_parser() -> argparse.ArgumentParser:
             f"{MAX_ATTEMPTS_ENVIRONMENT_VARIABLE} (default: "
             f"{DEFAULT_MAX_ATTEMPTS}). OCR integration is controlled by "
             f"{INTELLIGENT_OCR_ENABLED_ENVIRONMENT_VARIABLE} (default: false). "
-            f"Intelligence retry limits use {MAX_ATTEMPTS_VARIABLE} (default: 3)."
+            f"Intelligence retry limits use {MAX_ATTEMPTS_VARIABLE} "
+            f"(default: {DEFAULT_INTELLIGENCE_ATTEMPTS})."
         ),
     )
     parser.add_argument(

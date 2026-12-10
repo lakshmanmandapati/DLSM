@@ -323,6 +323,21 @@ class ResearchTools:
                 owner_id=self.scope.owner_id, document_id=target.document_id, version_id=target.version_id,
             ), session=session, **self.scope.restrictions.model_dump())
 
+    def knowledge(self, target: ResearchTarget, stamp: SourceStamp, fields, *, grain: str):
+        from document_agent.processing.verified_knowledge import read_records
+
+        self._check_explicit((target,))
+        return read_records(self, target, stamp, fields, grain=grain)
+
+    def publish_knowledge(self, target: ResearchTarget, stamp: SourceStamp, fields, records, *,
+                          grain: str, coverage_complete: bool = False,
+                          unresolved_fields: tuple[str, ...] = ()) -> int:
+        from document_agent.processing.verified_knowledge import publish_records
+
+        self._check_explicit((target,))
+        return publish_records(self, target, stamp, fields, records, grain=grain,
+                               coverage_complete=coverage_complete, unresolved_fields=unresolved_fields)
+
     def discover(self, plan: ResearchPlan) -> list[ContextualMatch]:
         if self.scope.kind == "selected" or plan.scope != self.scope:
             raise ValueError("Ranked discovery requires its authorized catalogue scope.")

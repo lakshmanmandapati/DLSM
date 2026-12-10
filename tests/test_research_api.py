@@ -27,6 +27,18 @@ OTHER = {"Authorization": "Bearer test-other"}
 TERMINAL = {"awaiting_continuation", "completed", "failed", "cancelled", "interrupted"}
 
 
+def test_missing_checkpoint_schema_returns_actionable_migration_error():
+    database_error = RuntimeError("database detail is intentionally hidden")
+    database_error.orig = SimpleNamespace(sqlstate="42P01")
+
+    result = research_runs._checkpoint_storage_error(database_error)
+
+    assert result.code == "research_storage_schema_missing"
+    assert result.status == 503
+    assert "migrations" in str(result)
+    assert "database detail" not in str(result)
+
+
 def fake_principal(authorization: str | None = Header(default=None)) -> AuthenticatedPrincipal:
     owner = {OWNER["Authorization"]: 7, OTHER["Authorization"]: 8}.get(authorization)
     if owner is None:
@@ -302,7 +314,7 @@ def test_technical_failures_are_controlled(api_workspace, monkeypatch, failure, 
     assert "private" not in json.dumps(finished)
 
 
-def test_provider_admission_defers_research_and_resumes_without_redoing_planning(api_workspace):
+def test_provider_admission_schedules_research_and_resumes_without_redoing_planning(api_workspace):
     previous = api_workspace.provider.respond
     attempted = False
 
@@ -318,14 +330,134 @@ def test_provider_admission_defers_research_and_resumes_without_redoing_planning
 
     api_workspace.provider.respond = defer
     _, path = submit(api_workspace.client, document_ids=[1])
-    paused = wait_for(api_workspace.client, path)
-    assert paused["state"] == "awaiting_continuation" and paused["error"]["code"] == "provider_deferred"
-    assert paused["continuation"] == "research"
-    assert action(api_workspace.client, path, "continue", paused["revision"]).status_code == 202
-    assert wait_for(api_workspace.client, path)["answer_status"] == "complete"
+    completed = wait_for(
+        api_workspace.client, path, states={"completed", "failed", "cancelled", "interrupted"},
+    )
+    assert completed["state"] == "completed" and completed["answer_status"] == "complete"
     page = api_workspace.client.get(f"{path}/results", headers=OWNER).json()
     assert page["research_statistics"]["provider_calls"] == 1 and page["answer_provider_calls"] == 0
     assert sum(call["schema_name"] == "query_understanding" for call in api_workspace.provider.calls) == 1
+
+
+def test_repeated_capacity_deferrals_schedule_one_continuation_each_time(api_workspace):
+    previous = api_workspace.provider.respond
+    deferred = 0
+
+    def defer_twice(model, **kwargs):
+        nonlocal deferred
+        if kwargs["schema_name"] == "research_extraction" and deferred < 2:
+            deferred += 1
+            tally = llm_client._request_tally.get()
+            tally.deferred += 1
+            tally.retry_at = max(tally.retry_at, time.monotonic() + 1)
+            raise llm_client.LLMAdmissionDeferred("synthetic capacity", retry_after=1)
+        return previous(model, **kwargs)
+
+    api_workspace.provider.respond = defer_twice
+    _, path = submit(api_workspace.client, document_ids=[1])
+    completed = wait_for(
+        api_workspace.client, path, states={"completed", "failed", "cancelled", "interrupted"},
+    )
+    assert completed["state"] == "completed"
+    assert deferred == 2
+    schemas = [call["schema_name"] for call in api_workspace.provider.calls]
+    assert schemas.count("query_understanding") == 1
+    assert schemas.count("research_extraction") == 3
+
+
+def test_provider_rate_limit_uses_retry_delay_for_automatic_resume(api_workspace):
+    previous = api_workspace.provider.respond
+    limited = False
+
+    def limit_once(model, **kwargs):
+        nonlocal limited
+        if kwargs["schema_name"] == "research_extraction" and not limited:
+            limited = True
+            raise llm_client.LLMRateLimitError("synthetic rate limit", retry_after=1)
+        return previous(model, **kwargs)
+
+    api_workspace.provider.respond = limit_once
+    _, path = submit(api_workspace.client, document_ids=[1])
+    completed = wait_for(
+        api_workspace.client, path, states={"completed", "failed", "cancelled", "interrupted"},
+    )
+    assert completed["state"] == "completed"
+    schemas = [call["schema_name"] for call in api_workspace.provider.calls]
+    assert schemas.count("query_understanding") == 1
+    assert schemas.count("research_extraction") == 2
+
+
+def test_cancel_while_waiting_prevents_scheduled_provider_resume(api_workspace):
+    previous = api_workspace.provider.respond
+    deferred = False
+
+    def defer_once(model, **kwargs):
+        nonlocal deferred
+        if kwargs["schema_name"] == "research_extraction" and not deferred:
+            deferred = True
+            raise llm_client.LLMAdmissionDeferred("synthetic capacity", retry_after=2)
+        return previous(model, **kwargs)
+
+    api_workspace.provider.respond = defer_once
+    _, path = submit(api_workspace.client, document_ids=[1])
+    waiting = wait_for(api_workspace.client, path)
+    assert waiting["state"] == "awaiting_continuation"
+    premature = action(api_workspace.client, path, "continue", waiting["revision"])
+    assert premature.status_code == 409
+    assert premature.headers.get("Retry-After") is not None
+    cancelled = action(api_workspace.client, path, "cancel", waiting["revision"])
+    assert cancelled.status_code == 202 and cancelled.json()["state"] == "cancelled"
+    time.sleep(2.1)
+    schemas = [call["schema_name"] for call in api_workspace.provider.calls]
+    assert schemas.count("query_understanding") == 1
+    assert schemas.count("research_extraction") == 1
+
+
+def test_planning_deferral_retries_same_run(api_workspace):
+    previous = api_workspace.provider.respond
+    attempted = False
+
+    def defer(model, **kwargs):
+        nonlocal attempted
+        if kwargs["schema_name"] == "query_understanding" and not attempted:
+            attempted = True
+            raise llm_client.LLMAdmissionDeferred("synthetic capacity", retry_after=1)
+        return previous(model, **kwargs)
+
+    api_workspace.provider.respond = defer
+    _, path = submit(api_workspace.client, document_ids=[1])
+    completed = wait_for(
+        api_workspace.client, path, states={"completed", "failed", "cancelled", "interrupted"},
+    )
+    assert completed["state"] == "completed" and completed["answer_status"] == "complete"
+    assert sum(call["schema_name"] == "query_understanding" for call in api_workspace.provider.calls) == 2
+
+
+def test_answer_association_deferral_reuses_completed_extraction(api_workspace):
+    api_workspace.intent = _fact(name="Start date", kind="date", unit=None)
+    api_workspace.library.data[(1, 12)] = (["Job J-5 | End date: 2026-12-08."], "Schedule.txt")
+    previous = api_workspace.provider.respond
+    attempts = 0
+
+    def defer(model, **kwargs):
+        nonlocal attempts
+        if kwargs["schema_name"] == "answer_associations":
+            attempts += 1
+            if attempts == 1:
+                raise llm_client.LLMAdmissionDeferred("synthetic capacity", retry_after=1)
+            return model.model_validate({"items": (
+                {"reference": "F1", "verdict": "unsupported", "shared_literal": None},
+            )})
+        return previous(model, **kwargs)
+
+    api_workspace.provider.respond = defer
+    _, path = submit(api_workspace.client, document_ids=[1], question="When did job J-5 start?")
+    completed = wait_for(
+        api_workspace.client, path, states={"completed", "failed", "cancelled", "interrupted"},
+    )
+    assert completed["state"] == "completed"
+    assert attempts == 2
+    assert sum(call["schema_name"] == "research_extraction" for call in api_workspace.provider.calls) == 1
 
 
 def test_classification_document_rows_survive_public_projection(api_workspace):
@@ -480,7 +612,7 @@ def test_pool_queue_and_activity_retention_are_bounded(monkeypatch):
     assert MAX_ACTIVE + 1 not in owners
 
 
-@pytest.mark.parametrize("documents", [3, 25, 100, 400, 401])
+@pytest.mark.parametrize("documents", [3, 25, 100, 400, 401, 1_000, 1_001])
 def test_synthetic_document_scale(api_workspace, documents):
     api_workspace.intent = understanding(
         primary_intent="counting", secondary_intents=["document_discovery"], requested_fields=[],
@@ -499,7 +631,7 @@ def test_synthetic_document_scale(api_workspace, documents):
     pauses = 0
     while (terminal := wait_for(client, path))["state"] == "awaiting_continuation":
         pauses += 1
-        assert pauses <= 16
+        assert pauses <= 60
         response = action(client, path, "continue", terminal["revision"])
         assert response.status_code == 202, response.text
     done = time.perf_counter()
@@ -510,12 +642,12 @@ def test_synthetic_document_scale(api_workspace, documents):
     result_time = time.perf_counter() - first_started
     data = result.json()
     covered = data["coverage"]["research"]
-    assert covered["documents_evaluated"] == min(400, documents)
-    assert covered["documents_remaining"] == max(0, documents - 400)
-    assert covered["enumeration"] == ("partial" if documents > 400 else "complete")
+    assert covered["documents_evaluated"] == min(1_000, documents)
+    assert covered["documents_remaining"] == max(0, documents - 1_000)
+    assert covered["enumeration"] == ("partial" if documents > 1_000 else "complete")
     calculation, = data["calculations"]
-    assert calculation["result"]["value"]["value"] == str(min(400, documents))
-    assert calculation["qualifier"] == ("incomplete" if documents > 400 else "final")
+    assert calculation["result"]["value"]["value"] == str(min(1_000, documents))
+    assert calculation["qualifier"] == ("incomplete" if documents > 1_000 else "final")
     assert all(limit <= 20 for _, limit in library.manifest_calls)
     assert not library.page_calls
     assert len(api_workspace.provider.calls) == 1

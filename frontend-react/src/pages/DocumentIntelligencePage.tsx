@@ -34,6 +34,9 @@ const errors: Record<string, string> = {
   provider_timeout: 'The model service timed out. Try again shortly.',
   provider_rate_limit: 'The model service is rate limited. Try again shortly.',
   provider_deferred: 'The model request is waiting for capacity. Try again shortly.',
+  provider_cooldown: 'The model service is cooling down after a rate limit. Retry shortly.',
+  provider_budget: 'The request exceeds the configured model budget. Narrow the document scope.',
+  provider_configuration: 'The model service budget is not configured. Contact the service administrator.',
   provider_unavailable: 'The model service is unavailable. Try again shortly.',
   invalid_provider_response: 'The model service returned an invalid response. Try again.',
   invalid_result: 'The service could not verify the research result. Ask the question again.',
@@ -45,6 +48,7 @@ function activityText(event: ResearchEvent): string | undefined {
   const messages: Record<string, string> = {
     research_queued: 'Research queued',
     research_started: 'Research started',
+    research_restarted: 'Research resumed from its saved progress after a service restart',
     question_understood: 'Question and requested information identified',
     scope_resolved: `Authorized scope resolved across ${count} documents`,
     discovery_completed: `Contextual discovery found ${count} ranked sources`,
@@ -256,15 +260,17 @@ function ResearchWorkspace({ token, userId }: { token: string; userId: number })
               <div className="min-w-0">
                 <p role="status" className="flex items-center gap-2 text-sm font-semibold text-slate-900">
                   {active && <Loader2 size={16} className="animate-spin text-indigo-600" aria-hidden />}
-                  {stateLabels[run.state]}
+                  {run.state === 'awaiting_continuation' && ['provider_deferred', 'provider_cooldown', 'provider_rate_limit'].includes(run.error?.code ?? '')
+                    ? 'Waiting for model capacity' : stateLabels[run.state]}
                 </p>
                 <p className="mt-1 break-words text-sm text-slate-700">{run.question}</p>
                 {run.state === 'cancelling' && <p className="mt-2 text-xs text-slate-600">Waiting for the current operation to stop.</p>}
               </div>
               <div className="flex flex-wrap gap-2">
-                {hasContinuation && (
+                {hasContinuation && !['provider_deferred', 'provider_cooldown', 'provider_rate_limit'].includes(run.error?.code ?? '') && (
                   <button type="button" className={primary} disabled={research.busy} onClick={() => void research.act('continue')}>
-                    Continue research <ChevronRight size={16} aria-hidden />
+                    Continue research
+                    <ChevronRight size={16} aria-hidden />
                   </button>
                 )}
                 {canCancel && (
@@ -274,6 +280,11 @@ function ResearchWorkspace({ token, userId }: { token: string; userId: number })
                 )}
               </div>
             </div>
+            {run.state === 'awaiting_continuation' && ['provider_deferred', 'provider_cooldown', 'provider_rate_limit'].includes(run.error?.code ?? '') && (
+              <p className="mt-3 text-sm text-slate-600">
+                Research will resume automatically when model capacity is available. You can cancel this run while it waits.
+              </p>
+            )}
             {run.error && <p role="alert" className="mt-3 text-sm text-red-800">
               {errors[run.error.code] ?? 'The research service encountered a technical problem. Try the question again.'}
             </p>}

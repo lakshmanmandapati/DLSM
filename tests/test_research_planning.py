@@ -1,4 +1,4 @@
-"""Offline tests for typed research planning, authorization and Groq transport."""
+"""Offline tests for typed research planning, authorization and Gemini transport."""
 
 import json
 from contextlib import contextmanager
@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from groq import APIStatusError, APITimeoutError
+from tests.provider_errors import APIStatusError, APITimeoutError
 from pydantic import ValidationError
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import SQLAlchemyError
@@ -29,6 +29,7 @@ from document_agent.processing.query_understanding import (
     MAX_PLANNING_COMPLETION_TOKENS,
     QueryUnderstanding,
     question_contains_literal,
+    understand_query,
 )
 from document_agent.processing.research_plan import (
     ResearchBudget,
@@ -110,9 +111,9 @@ def provider(monkeypatch):
         provider.configs.append(kwargs)
         yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic-key")
-    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setattr(llm_client, "Gemini", client)
     return provider
 
 
@@ -269,7 +270,7 @@ def test_postgres_resolver_binds_owner_exact_pairs_and_latest_versions():
     (OwnedResearchVersion(2, 8),),
     (OwnedResearchVersion(2, 7), OwnedResearchVersion(99, 12)),
 ])
-def test_missing_mismatched_or_expanded_scope_fails_before_groq(monkeypatch, provider, rows):
+def test_missing_mismatched_or_expanded_scope_fails_before_gemini(monkeypatch, provider, rows):
     monkeypatch.setattr(research_plan, "resolve_owned_research_versions", Mock(return_value=rows))
     with pytest.raises(ResearchPlanningError) as error:
         plan_research(ResearchQueryRequest(
@@ -290,12 +291,64 @@ def test_scope_read_failure_is_redacted(monkeypatch, provider):
     assert provider.calls == []
 
 
+def test_invoice_identifier_listing_defaults_to_one_value_per_version(provider):
+    provider.responses = [_proposed(
+        goals=["listing"], requested_fields=[_field("invoice_numbers", value_type="identifier")],
+        search_terms=["invoice number"], record_grain="records", coverage="exhaustive",
+        output_format="list",
+    )]
+
+    result = understand_query("List out the all the Invoice Numbers", has_explicit_selection=False)
+
+    assert result.record_grain == "reported_per_version"
+    assert result.requested_fields[0].name == "invoice_numbers"
+    assert result.record_subject is None
+
+
+def test_explicit_row_grain_is_preserved_for_invoice_listing(provider):
+    provider.responses = [_proposed(
+        goals=["listing"], requested_fields=[_field("invoice number", value_type="identifier")],
+        search_terms=["invoice number"], record_grain="records", coverage="exhaustive",
+        output_format="list", record_subject="invoice line item",
+    )]
+
+    result = understand_query("List invoice numbers by line item", has_explicit_selection=False)
+
+    assert result.record_grain == "records"
+
+
+@pytest.mark.parametrize(
+    ("question", "field_name", "search_term"),
+    [
+        ("List all ACK Numbers", "ack_numbers", "ack number"),
+        ("List all URN Numbers", "urn_numbers", "urn number"),
+    ],
+)
+def test_abbreviated_document_identifiers_use_per_version_grain(provider, question, field_name, search_term):
+    provider.responses = [_proposed(
+        goals=["listing"], requested_fields=[_field(field_name, value_type="identifier")],
+        search_terms=[search_term], record_grain="unspecified", coverage="exhaustive",
+        output_format="list",
+    )]
+
+    result = understand_query(question, has_explicit_selection=False)
+
+    assert result.record_grain == "reported_per_version"
+
+
 @pytest.mark.parametrize(
     ("question", "changes", "required", "expected_ops"),
     [
         (
             "List the shift dates.", {"goals": ["listing"], "output_format": "list"},
             "exhaustive", ["enumerate_authorized_versions", "read_pages", "extract_fields", "validate_evidence"],
+        ),
+        (
+            "List out the all the Invoice Numbers", {
+                "goals": ["listing"], "requested_fields": [_field("invoice_number", value_type="identifier")],
+                "record_grain": "reported_per_version", "output_format": "list",
+            }, "exhaustive", ["enumerate_authorized_versions", "read_version_profiles", "read_pages",
+                              "extract_fields", "validate_evidence"],
         ),
         (
             "How many participants attended?", {
@@ -311,7 +364,7 @@ def test_scope_read_failure_is_redacted(monkeypatch, provider):
                 "goals": [],
                 "comparison": {"criteria": ["reported capacity"], "method": "side_by_side", "field": None},
                 "record_grain": "reported_per_version",
-            }, "exhaustive", ["enumerate_authorized_versions", "read_pages", "extract_fields",
+            }, "exhaustive", ["enumerate_authorized_versions", "read_version_profiles", "read_pages", "extract_fields",
                               "validate_evidence", "compare_records"],
         ),
         (
@@ -542,7 +595,7 @@ def test_structured_comparison_requires_sourced_values_for_every_version(
     else:
         assert plan.strategy == "exhaustive"
         assert plan.structured_sources == ()
-        assert _ops(plan)[:2] == ["enumerate_authorized_versions", "read_pages"]
+        assert _ops(plan)[:3] == ["enumerate_authorized_versions", "read_version_profiles", "read_pages"]
     assert plan.completeness.require_full_scope
 
 
@@ -634,7 +687,7 @@ def test_invalid_scope_budget_and_tampered_steps_rejected(provider):
 
 @pytest.mark.parametrize("reason", ["timeout", "provider", "invalid_response"])
 def test_provider_errors_are_controlled_and_redacted(provider, reason, caplog):
-    request = httpx.Request("POST", "https://api.groq.com/")
+    request = httpx.Request("POST", "https://api.gemini.com/")
     provider.responses = [{
         "timeout": APITimeoutError(request),
         "provider": APIStatusError(
@@ -655,7 +708,7 @@ def test_provider_errors_are_controlled_and_redacted(provider, reason, caplog):
     "Count all my documents.",
     "What is the total number of documents in my library?",
 ])
-def test_plain_catalogue_count_does_not_call_groq(provider, question):
+def test_plain_catalogue_count_does_not_call_gemini(provider, question):
     restrictions = CatalogueRestrictions(collection_id=5, exclude_archived=True)
     plan = plan_research(
         ResearchQueryRequest(question=question, restrictions=restrictions),

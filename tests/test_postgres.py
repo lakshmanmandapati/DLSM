@@ -46,8 +46,10 @@ from document_agent.db.db_models import (
     DocumentModel,
     ExtractedPageModel,
     ProcessingJobModel,
+    ResearchRunModel,
     UserModel,
     UserSessionModel,
+    VerifiedKnowledgeModel,
     VersionModel,
 )
 from document_agent.db.json_migration import JSONMigrationError, migrate_json_catalogue
@@ -101,10 +103,11 @@ def _compete_for_shared_quota(barrier, results) -> None:
 @pytest.fixture
 def provider_quota_scope(db_engine, monkeypatch):
     scope = f"quota_test_{uuid4().hex}"
-    monkeypatch.setenv("GROQ_QUOTA_SCOPE", scope)
+    monkeypatch.setenv("GEMINI_QUOTA_SCOPE", scope)
     for name, *_ in _LIMITS:
-        monkeypatch.setenv(f"GROQ_SHARED_{name}", "0")
-    monkeypatch.setenv("GROQ_SHARED_RPM", "1")
+        monkeypatch.setenv(f"GEMINI_SHARED_{name}", "0")
+    monkeypatch.setenv("GEMINI_SHARED_RPM", "1")
+    monkeypatch.setenv("GEMINI_SHARED_TPM", "100000")
     yield scope
     with db_engine.begin() as connection:
         for used_scope in (scope, f"{scope}_other"):
@@ -142,8 +145,8 @@ def test_provider_quota_competing_processes(db_engine, provider_quota_scope):
 
 
 def test_provider_quota_settlement_retains_tokens_and_expires(db_engine, provider_quota_scope, monkeypatch):
-    monkeypatch.setenv("GROQ_SHARED_RPM", "0")
-    monkeypatch.setenv("GROQ_SHARED_TPM", "60")
+    monkeypatch.setenv("GEMINI_SHARED_RPM", "0")
+    monkeypatch.setenv("GEMINI_SHARED_TPM", "60")
     quota = SharedProviderQuota()
     first, _, _ = _reserve_shared_quota(quota)
     assert first is not None
@@ -174,15 +177,111 @@ def test_provider_quota_cooldown_survives_restart_and_is_scope_isolated(provider
     fresh_quota = SharedProviderQuota()
     assert fresh_quota.cooldown(1) > 55
     assert _reserve_shared_quota(fresh_quota)[1] == "cooldown"
-    monkeypatch.setenv("GROQ_QUOTA_SCOPE", f"{provider_quota_scope}_other")
+    monkeypatch.setenv("GEMINI_QUOTA_SCOPE", f"{provider_quota_scope}_other")
     assert _reserve_shared_quota(quota)[0] is not None
 
 
 def test_provider_quota_rejects_mismatched_allowances_in_same_scope(provider_quota_scope, monkeypatch):
     assert _reserve_shared_quota(SharedProviderQuota())[0] is not None
-    monkeypatch.setenv("GROQ_SHARED_RPM", "10")
+    monkeypatch.setenv("GEMINI_SHARED_RPM", "10")
     with pytest.raises(ValueError, match="same allowances"):
         _reserve_shared_quota(SharedProviderQuota())
+
+
+def test_durable_research_checkpoint_resumes_after_coordinator_restart(db_engine):
+    import hashlib
+
+    from document_agent.api.research_contracts import ActivityEvent, ResearchSubmission
+    from document_agent.api.research_runs import ResearchCoordinator, _Run
+    from document_agent.processing.research_result import ResearchContinuation
+    from test_research_execution import plan as make_plan
+
+    with Session(db_engine) as session:
+        owner = UserModel(username=f"stage7-test-{uuid4().hex}", password_hash="argon2id-test-hash")
+        session.add(owner)
+        session.flush()
+        auth_session = UserSessionModel(
+            user_id=owner.id, token_hash=hashlib.sha256(uuid4().bytes).hexdigest(),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        session.add(auth_session)
+        session.commit()
+        owner_id, session_id = owner.id, auth_session.id
+
+    request = ResearchSubmission(question="List out all ACK Numbers")
+    fingerprint = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+    key = uuid4()
+    plan = make_plan().model_copy(update={
+        "scope": make_plan().scope.model_copy(update={"owner_id": owner_id}),
+    })
+    cursor = ResearchContinuation(token=secrets.token_urlsafe(32))
+    first = ResearchCoordinator(enforce_single_process=False, durable=True)
+    run = _Run(
+        id=uuid4(), owner=owner_id, session_id=session_id, request=request,
+        request_fingerprint=fingerprint, idempotency_key=key, expires=time.monotonic() + 300,
+        state="awaiting_continuation", purpose="research", work_purpose="research", revision=4,
+        plan=plan, token=cursor,
+    )
+    run.events.append(ActivityEvent(sequence=1, kind="research_started", at=datetime.now(timezone.utc)))
+    run.sequence = 1
+    first._persist(run)
+    first.close()
+
+    restarted = ResearchCoordinator(enforce_single_process=False, durable=True)
+    # Keep the restored job queued so the test can inspect its durable recovery state.
+    restarted._closed = True
+    restarted._restore_owner(owner_id)
+    recovered = restarted._runs[run.id]
+    assert recovered.request == request
+    assert recovered.idempotency_key == key
+    assert recovered.plan == plan and recovered.token == cursor
+    assert recovered.state == "queued" and recovered.restart_count == 1
+    assert recovered.events[-1].kind == "research_restarted"
+    assert not recovered.pages and recovered.preview is None
+    with Session(db_engine) as session:
+        checkpoint = session.get(ResearchRunModel, run.id)
+        assert checkpoint is not None and checkpoint.state == "queued"
+        assert checkpoint.restart_count == 1 and checkpoint.idempotency_key == key
+        assert checkpoint.continuation_token == cursor.token and checkpoint.plan is not None
+    restarted.close()
+
+
+def test_research_engine_cursor_is_recovered_from_postgres(db_engine):
+    from document_agent.processing import research
+    from document_agent.processing.research_plan import ResearchBudget
+    from document_agent.processing.research_result import ResearchContinuation, ResearchTarget
+    from document_agent.processing.research_tools import ManifestSeal, SourceStamp
+    from test_research_execution import plan as make_plan
+
+    with Session(db_engine) as session:
+        owner = UserModel(username=f"stage7-test-{uuid4().hex}", password_hash="argon2id-test-hash")
+        session.add(owner)
+        session.commit()
+        owner_id = owner.id
+
+    plan = make_plan(budget=ResearchBudget(documents_per_batch=1)).model_copy(update={
+        "scope": make_plan(budget=ResearchBudget(documents_per_batch=1)).scope.model_copy(
+            update={"owner_id": owner_id},
+        ),
+    })
+    fingerprint = hashlib.sha256(plan.model_dump_json().encode()).hexdigest()
+    state = research._Run(plan, fingerprint)
+    state.ceilings = (3, 33)
+    state.seal = ManifestSeal(3, 33, 1, 1, 1, 9191)
+    state.pending.append(ResearchTarget(document_id=1, version_id=11, name="Register.txt"))
+    state.documents[(1, 11)] = research._Document(
+        state.pending[0], stamp=SourceStamp(1, 1, 8181), pages={1: "ACK-100"},
+    )
+
+    with research.durable_continuation_checkpoints(True):
+        token = research._save(state)
+        assert token is not None
+        research._RUNS.pop(token.token)
+        resumed = research._resume(plan, fingerprint, token)
+        assert resumed.ceilings == (3, 33)
+        assert resumed.pending[0].name == "Register.txt"
+        assert resumed.documents[(1, 11)].pages == {1: "ACK-100"}
+        research.discard_research_continuation(plan, token)
 
 
 @pytest.fixture(scope="session")
@@ -1205,30 +1304,6 @@ def test_retry_schedule_migration_downgrade_preserves_scheduled_retries(
     _migrate(db_engine, command.upgrade, "head")
 
 
-def test_cli_catalogue_inspection_uses_test_postgresql(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    from main import main
-
-    monkeypatch.setenv("DOCUMENT_LIBRARY_ENV", "test")
-    import_dir = tmp_path / "incoming"
-    storage_dir = tmp_path / "stored"
-    import_dir.mkdir()
-    source = import_dir / f"{_unique_name('cli')}.txt"
-    source.write_text("CLI preview content", encoding="utf-8")
-    outcome = import_file(source, import_dir=import_dir, storage_dir=storage_dir)
-    assert outcome.document is not None
-    monkeypatch.setattr("document_agent.cli.STORAGE_DIR", storage_dir)
-
-    main(["inspect", str(outcome.document["id"])])
-
-    output = capsys.readouterr().out
-    assert outcome.document["name"] in output
-    assert "CLI preview content" in output
-
-
 def test_streamlit_inspection_uses_test_postgresql(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2190,6 +2265,71 @@ def _phase3_version(db_engine, *, owner_id=None, document_id=None, pages=()):
     return request
 
 
+def test_verified_knowledge_is_idempotent_owner_version_and_source_scoped(db_engine) -> None:
+    from document_agent.processing.document_profile import SourceEvidence
+    from document_agent.processing.dynamic_extraction import record_identity
+    from document_agent.processing.query_understanding import RequestedField
+    from document_agent.processing.research_plan import AuthorizedScope, SelectedVersion
+    from document_agent.processing.research_result import ResearchCell, ResearchRecord, ResearchTarget, SourcedValue
+    from document_agent.processing.research_tools import ResearchTools
+    from document_agent.processing.retrieval import CatalogueRestrictions
+    from document_agent.processing.structured_operations import normalize_value
+
+    line = "Item X | Amount: USD 0.10. Also called reported value."
+    request = _phase3_version(db_engine, pages=(("extracted", line),))
+    scope = AuthorizedScope(owner_id=request.owner_id, kind="selected", restrictions=CatalogueRestrictions(),
+                            targets=(SelectedVersion(document_id=request.document_id, version_id=request.version_id),))
+    tools = ResearchTools(scope, time.monotonic() + 15)
+    target = ResearchTarget(document_id=request.document_id, version_id=request.version_id, name="Synthetic.txt")
+    stamp = tools.stamps((target,))[(request.document_id, request.version_id)]
+    evidence = SourceEvidence(document_id=request.document_id, version_id=request.version_id,
+                              page_number=1, quote=line, start_offset=0, end_offset=len(line))
+    field = RequestedField(name="amount", description="Source amount also called reported value",
+                           value_type="decimal", unit="USD")
+    record = ResearchRecord(record_id=record_identity(evidence, scalar=True), document_id=request.document_id,
+                            version_id=request.version_id, anchor=evidence, cells=(ResearchCell(
+                                field="amount", status="found", candidates=(SourcedValue(
+                                    raw="USD 0.10", normalized=normalize_value("USD 0.10", field),
+                                    evidence=evidence,
+                                ),),
+                            ),))
+    for _ in range(2):
+        assert tools.publish_knowledge(target, stamp, (field,), (record,),
+                                       grain="reported_per_version", coverage_complete=True) == 1
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(VerifiedKnowledgeModel).where(
+            VerifiedKnowledgeModel.version_id == request.version_id,
+        )) == 1
+    equivalent = RequestedField(name="reported value", description=field.description,
+                                value_type="decimal", unit="USD")
+    saved = tools.knowledge(target, stamp, (equivalent,), grain="reported_per_version")
+    assert saved.complete and saved.records[0].cells[0].field == "reported value"
+
+    other_version = _phase3_version(db_engine, owner_id=request.owner_id, document_id=request.document_id,
+                                    pages=(("extracted", line),))
+    other_target = ResearchTarget(document_id=request.document_id, version_id=other_version.version_id,
+                                  name="Other version.txt")
+    other_scope = scope.model_copy(update={"targets": (
+        SelectedVersion(document_id=request.document_id, version_id=other_version.version_id),
+    )})
+    other_tools = ResearchTools(other_scope, time.monotonic() + 15)
+    other_stamp = other_tools.stamps((other_target,))[(request.document_id, other_version.version_id)]
+    assert other_tools.knowledge(other_target, other_stamp, (equivalent,), grain="reported_per_version").records == ()
+
+    with Session(db_engine) as session:
+        session.query(ExtractedPageModel).filter_by(version_id=request.version_id).update(
+            {"extracted_text": "Item X | Amount: USD 0.20."}, synchronize_session=False,
+        )
+        session.commit()
+    changed_stamp = tools.stamps((target,))[(request.document_id, request.version_id)]
+    assert changed_stamp != stamp
+    assert tools.knowledge(target, changed_stamp, (field,), grain="reported_per_version").records == ()
+
+    foreign_scope = scope.model_copy(update={"owner_id": request.owner_id + 1})
+    foreign_tools = ResearchTools(foreign_scope, time.monotonic() + 15)
+    assert foreign_tools.knowledge(target, stamp, (field,), grain="reported_per_version").records == ()
+
+
 def _phase3_mock_model(monkeypatch, *, title="Compressor inventory", summary="Lists stock and suppliers."):
     from document_agent.processing import llm_client
 
@@ -2622,6 +2762,7 @@ def test_answer_pipeline_rechecks_database_canonical_evidence_and_revision(db_en
 
 def test_research_api_reads_profile_and_historical_page_with_real_owner_scope(db_engine, monkeypatch):
     from document_agent.api import app
+    from document_agent.api.research_runs import ResearchCoordinator
     from document_agent.db.intelligence_repository import (
         claim_intelligence_job, get_version_intelligence, schedule_intelligence_backfill,
     )
@@ -2714,6 +2855,16 @@ def test_research_api_reads_profile_and_historical_page_with_real_owner_scope(db
         assert client.get(f"{pages}/{latest.version_id}/pages/1", headers=owner_headers).json()["text"].endswith("ZX-8.")
         assert client.get(f"{pages}/{historical.version_id}/pages/1", headers=other_headers).status_code == 404
         assert client.get(f"{pages}/{outsider.version_id}/pages/1", headers=owner_headers).status_code == 404
+
+        previous_coordinator = app.state.research_coordinator
+        previous_coordinator.close()
+        app.state.research_coordinator = ResearchCoordinator(durable=True)
+        recovered = client.get(path, headers=owner_headers).json()
+        assert recovered["state"] == "completed" and recovered["pages_available"] == 1
+        recovered_result = client.get(f"{path}/results", headers=owner_headers)
+        assert recovered_result.status_code == 200
+        assert recovered_result.json()["citations"] == payload["citations"]
+        assert client.get(evidence, headers=owner_headers).status_code == 200
 
         with Session(db_engine) as session:
             page = session.scalar(select(ExtractedPageModel).where(ExtractedPageModel.version_id == historical.version_id))

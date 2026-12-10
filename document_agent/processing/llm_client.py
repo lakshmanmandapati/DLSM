@@ -1,10 +1,12 @@
-"""Shared, synchronous Groq transport for structured document tasks."""
+"""Shared, synchronous Gemini transport for structured document tasks."""
 
 import json
 import logging
 import os
+import re
 import threading
 import time
+from types import SimpleNamespace
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -13,28 +15,29 @@ from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from dotenv import load_dotenv
-from groq import APIConnectionError, APIStatusError, APITimeoutError, Groq, GroqError, RateLimitError
+import httpx
 from pydantic import BaseModel, ValidationError
 
-from document_agent.processing.provider_quota import ProviderQuota, estimate_input_tokens, retry_delay
+from document_agent.processing.provider_quota import (
+    ProviderQuota, configured_limits, estimate_chat_input_tokens, estimate_input_tokens, retry_delay,
+)
 from document_agent.processing.research_activity import check_research_cancelled
 from document_agent.processing.shared_provider_quota import QuotaCoordinationError, SharedProviderQuota
 
 
 load_dotenv()
 
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
-GROQ_REQUEST_TIMEOUT_SECONDS = 20.0
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_REQUEST_TIMEOUT_SECONDS = 20.0
 _LOGGABLE_PROVIDER_CODES = frozenset({
-    "context_length_exceeded",
-    "invalid_api_key",
-    "json_validate_failed",
-    "rate_limit_exceeded",
-    "upstream_error",
+    "API_KEY_INVALID", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED",
+    "INVALID_ARGUMENT", "INTERNAL", "UNAVAILABLE",
 })
+_RATE_HEADER_NAMES = frozenset({"retry-after"})
+_SAFE_HEADER_VALUE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?(?:ms|s|m|h|d)?)+$")
 logger = logging.getLogger(__name__)
 # SDK DEBUG records include serialized request options and provider headers.
-logging.getLogger("groq._base_client").addFilter(lambda record: record.levelno >= logging.INFO)
 _PROVIDER_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="document-provider")
 _PROVIDER_SLOTS = threading.BoundedSemaphore(4)
 _QUOTA: ProviderQuota | SharedProviderQuota = SharedProviderQuota()
@@ -58,7 +61,91 @@ class ProviderRequests:
         return max(0.0, self.retry_at - time.monotonic())
 
 
-_request_tally: ContextVar[ProviderRequests | None] = ContextVar("groq_request_tally", default=None)
+_request_tally: ContextVar[ProviderRequests | None] = ContextVar("gemini_request_tally", default=None)
+
+
+class _GeminiAPIError(Exception):
+    def __init__(self, status_code: int, headers: Any, body: Any) -> None:
+        super().__init__("Gemini API request failed.")
+        self.status_code = status_code
+        self.headers = headers
+        self.body = body
+
+
+class Gemini:
+    """Small REST adapter so API responses and retry behavior stay explicit."""
+
+    def __init__(self, *, api_key: str, timeout: float, max_retries: int = 0,
+                 http_client: httpx.Client | None = None) -> None:
+        if max_retries != 0:
+            raise ValueError("SDK retries must remain disabled.")
+        self._api_key = api_key
+        self._timeout = timeout
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.Client(timeout=timeout)
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def __enter__(self) -> "Gemini":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def _create(self, *, model: str, messages: list[dict[str, str]], response_format: dict[str, Any],
+                max_completion_tokens: int, temperature: float = 0,
+                reasoning_effort: str | None = None) -> Any:
+        system_prompt = messages[0]["content"]
+        user_prompt = messages[1]["content"]
+        generation_config: dict[str, Any] = {
+            "temperature": temperature,
+            "maxOutputTokens": max_completion_tokens,
+            "responseMimeType": "application/json",
+            "responseJsonSchema": response_format["json_schema"]["schema"],
+        }
+        if reasoning_effort in {"minimal", "low", "medium", "high"}:
+            generation_config["thinkingConfig"] = {"thinkingLevel": reasoning_effort.upper()}
+        response = self._client.post(
+            f"{GEMINI_API_BASE_URL}/{model}:generateContent",
+            headers={"x-goog-api-key": self._api_key, "content-type": "application/json"},
+            json={
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": generation_config,
+            },
+        )
+        try:
+            payload = response.json()
+        except (ValueError, json.JSONDecodeError):
+            payload = {}
+        if response.is_error:
+            raise _GeminiAPIError(response.status_code, response.headers, payload)
+        candidates = payload.get("candidates") if isinstance(payload, dict) else None
+        candidate = candidates[0] if isinstance(candidates, list) and candidates else {}
+        candidate = candidate if isinstance(candidate, dict) else {}
+        content_data = candidate.get("content")
+        content_data = content_data if isinstance(content_data, dict) else {}
+        parts = content_data.get("parts", [])
+        parts = parts if isinstance(parts, list) else []
+        content = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+        usage_data = payload.get("usageMetadata", {}) if isinstance(payload, dict) else {}
+        usage_data = usage_data if isinstance(usage_data, dict) else {}
+        usage = SimpleNamespace(
+            prompt_tokens=usage_data.get("promptTokenCount"),
+            completion_tokens=usage_data.get("candidatesTokenCount"),
+            total_tokens=usage_data.get("totalTokenCount"),
+        )
+        finish_reason = candidate.get("finishReason", "")
+        finish_reason = {"STOP": "stop", "MAX_TOKENS": "length"}.get(finish_reason, finish_reason.lower())
+        return SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason=finish_reason,
+                                     message=SimpleNamespace(content=content))] if candidate else [],
+            usage=usage,
+            headers=response.headers,
+        )
+
+
+_GeminiREST = Gemini
 
 
 @contextmanager
@@ -98,6 +185,10 @@ class LLMRateLimitError(LLMError):
 
 class LLMAdmissionDeferred(LLMRateLimitError):
     """Capacity or coordination is temporarily unavailable before dispatch."""
+
+
+class LLMProviderCooldown(LLMAdmissionDeferred):
+    """A provider rate-limit cooldown is active before dispatch."""
 
 
 class LLMProviderError(LLMError):
@@ -191,13 +282,28 @@ def is_transient_provider_error(error: LLMError) -> bool:
     )
 
 
+def configured_input_capacity(max_completion_tokens: int) -> int | None:
+    """Maximum estimated input allowed by configured token dimensions."""
+    prefix = "GEMINI_SHARED" if isinstance(_QUOTA, SharedProviderQuota) else "GEMINI_LOCAL"
+    try:
+        limits = configured_limits(prefix)
+    except ValueError:
+        raise LLMConfigurationError("Gemini quota configuration is invalid.") from None
+    capacities = [
+        limit if dimension == "prompt" else limit - max_completion_tokens
+        for _, _, dimension, limit in limits if dimension in {"prompt", "total"}
+    ]
+    return min(capacities) if capacities else None
+
+
 def _deferral(task: str, reason: str, delay: float) -> LLMAdmissionDeferred:
     tally = _request_tally.get()
     if tally is not None:
         tally.deferred += 1
         tally.retry_at = max(tally.retry_at, time.monotonic() + delay)
-    logger.info("Groq admission task=%s outcome=deferred reason=%s retry_after_seconds=%.3f", task, reason, delay)
-    return LLMAdmissionDeferred("Document provider capacity is temporarily unavailable.", retry_after=delay)
+    logger.info("Gemini admission task=%s outcome=deferred reason=%s retry_after_seconds=%.3f", task, reason, delay)
+    error_type = LLMProviderCooldown if reason == "cooldown" else LLMAdmissionDeferred
+    return error_type("Document provider capacity is temporarily unavailable.", retry_after=delay)
 
 
 def _run_before_deadline(operation: Callable[[], Result], deadline: float, task: str) -> Result:
@@ -227,23 +333,51 @@ def _run_before_deadline(operation: Callable[[], Result], deadline: float, task:
         future.cancel()
 
 
-def _safe_provider_error_code(error: APIStatusError) -> str | None:
+def _safe_provider_error_code(error: _GeminiAPIError) -> str | None:
     if not isinstance(error.body, dict):
         return None
     details = error.body.get("error")
-    code = (details if isinstance(details, dict) else error.body).get("code")
+    code = (details if isinstance(details, dict) else error.body).get("status")
     if isinstance(code, str) and code in _LOGGABLE_PROVIDER_CODES:
         return code
     return None
 
 
-def _log_provider_status_error(error: APIStatusError) -> None:
+def _safe_rate_limit_headers(headers: Any) -> dict[str, str]:
+    """Return only documented quota headers with bounded numeric values."""
+    if headers is None or not hasattr(headers, "items"):
+        return {}
+    safe = {}
+    for name, value in headers.items():
+        key = str(name).lower()
+        text = str(value).strip()
+        if key in _RATE_HEADER_NAMES and len(text) <= 32 and _SAFE_HEADER_VALUE.fullmatch(text):
+            safe[key] = text
+    return safe
+
+
+def _observe_provider_capacity(
+    quota: ProviderQuota | SharedProviderQuota, headers: Any, task: str,
+) -> None:
+    safe = _safe_rate_limit_headers(headers)
+    if not safe:
+        return
+    logger.info("Gemini rate headers task=%s %s", task, " ".join(
+        f"{name}={value}" for name, value in sorted(safe.items())
+    ))
+    if safe.get("x-ratelimit-remaining-tokens") == "0":
+        delay = retry_delay(safe)
+        try:
+            quota.cooldown(delay)
+        except QuotaCoordinationError:
+            logger.warning("Gemini shared cooldown publication unavailable task=%s", task)
+
+
+def _log_provider_status_error(error: _GeminiAPIError) -> None:
     code = _safe_provider_error_code(error)
     logger.error(
-        "Groq provider status error: exception_class=%s http_status=%s%s",
-        type(error).__name__,
-        error.status_code,
-        f" provider_code={code}" if code else "",
+        "Gemini provider status error: http_status=%s%s",
+        error.status_code, f" provider_code={code}" if code else "",
     )
 
 
@@ -263,7 +397,7 @@ def request_structured(
     timeout_seconds: float | None = None,
 ) -> str:
     """Request one strict-schema completion with no SDK retries."""
-    timeout = GROQ_REQUEST_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    timeout = GEMINI_REQUEST_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     if _dispatch_control.get() is None:
         return _run_before_deadline(
             lambda: request_structured(
@@ -276,18 +410,29 @@ def request_structured(
     control = _dispatch_control.get()
     assert control is not None
     control.check()
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
-    model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip()
+    if max_completion_tokens < 1 or max_input_bytes is not None and max_input_bytes < 1:
+        raise LLMConfigurationError("Structured request budgets must be positive.")
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
     if not api_key or not model:
-        raise LLMConfigurationError("Groq configuration is missing.")
+        raise LLMConfigurationError("Gemini configuration is missing.")
 
     prompt_data = json.dumps(data, ensure_ascii=False)
     response_format = structured_response_format(schema_name, schema)
     serialized = system_prompt + prompt_data + json.dumps(response_format)
-    if max_input_bytes is not None and len(serialized.encode("utf-8")) > max_input_bytes:
+    input_bytes = len(serialized.encode("utf-8"))
+    if max_input_bytes is not None and input_bytes > max_input_bytes:
+        logger.info("Gemini admission task=%s outcome=oversized reason=task_input_bytes "
+                    "input_bytes=%d max_input_bytes=%d dispatched=false",
+                    schema_name, input_bytes, max_input_bytes)
         raise LLMInputLimitError("The structured request exceeds its input budget.")
 
-    estimate = estimate_input_tokens(serialized)
+    estimate = estimate_chat_input_tokens(
+        system_prompt, prompt_data, json.dumps(response_format, ensure_ascii=False), model=model,
+    )
+    logger.info("Gemini request task=%s input_bytes=%d estimated_input=%d max_completion=%d "
+                "reserved_tokens=%d", schema_name, input_bytes, estimate,
+                max_completion_tokens, estimate + max_completion_tokens)
     quota = _QUOTA
     try:
         reservation, reason, delay = quota.reserve(
@@ -297,38 +442,38 @@ def request_structured(
         control.check()
         raise _deferral(schema_name, "coordination_unavailable", 5) from None
     except ValueError:
-        raise LLMConfigurationError("Groq quota configuration is invalid. Check the scope and allowances.") from None
+        raise LLMConfigurationError("Gemini quota configuration is invalid. Check the scope and allowances.") from None
     if reservation is None:
         assert reason is not None
         if delay == 0:
-            logger.info("Groq admission task=%s model=%s outcome=oversized reason=%s "
-                        "estimated_input=%d max_completion=%d", schema_name, model, reason, estimate,
-                        max_completion_tokens)
+            logger.info("Gemini admission task=%s outcome=oversized reason=%s input_bytes=%d "
+                        "estimated_input=%d max_completion=%d reserved_tokens=%d dispatched=false",
+                        schema_name, reason, input_bytes, estimate, max_completion_tokens,
+                        estimate + max_completion_tokens)
             raise LLMQuotaExceededError("The request exceeds the configured provider allowance.")
         raise _deferral(schema_name, reason, delay)
 
-    logger.info("Groq admission task=%s model=%s outcome=reserved estimated_input=%d "
-                "max_completion=%d reserved_tokens=%d", schema_name, model, estimate,
+    logger.info("Gemini admission task=%s outcome=reserved input_bytes=%d estimated_input=%d "
+                "max_completion=%d reserved_tokens=%d", schema_name, input_bytes, estimate,
                 max_completion_tokens, reservation.total)
-    options = {} if reasoning_effort is None else {"reasoning_effort": reasoning_effort}
     dispatched = False
     tally = _request_tally.get()
     usage = None
+    response_headers = None
     started = time.monotonic()
     error_class = None
     try:
         control.check()
-        with Groq(
+        with Gemini(
             api_key=api_key, timeout=min(timeout, control.deadline - time.monotonic()), max_retries=0,
         ) as client:
-            create = client.chat.completions.create
             with control.lock:
                 control.check()
                 if tally is not None:
                     tally.count += 1
                     tally.estimated_prompt_tokens += estimate
                 dispatched = True
-            response = create(
+            response = client.chat.completions.create(
                 model=model,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -337,28 +482,50 @@ def request_structured(
                 response_format=response_format,
                 temperature=0,
                 max_completion_tokens=max_completion_tokens,
-                **options,
+                reasoning_effort=reasoning_effort,
             )
+            response_headers = getattr(response, "headers", None)
             usage = getattr(response, "usage", None)
     except LLMError as error:
         error_class = type(error).__name__
         raise
-    except GroqError as error:
-        classified = _classify_sdk_error(error, schema_name, quota)
+    except httpx.TimeoutException:
+        error_class = "LLMTimeoutError"
+        raise LLMTimeoutError("The Gemini request timed out.") from None
+    except httpx.NetworkError:
+        error_class = "LLMConnectionError"
+        raise LLMConnectionError("The Gemini connection failed.") from None
+    except Exception as error:
+        if type(error).__name__ == "APITimeoutError":
+            error_class = "LLMTimeoutError"
+            raise LLMTimeoutError("The Gemini request timed out.") from None
+        if type(error).__name__ == "APIConnectionError":
+            error_class = "LLMConnectionError"
+            raise LLMConnectionError("The Gemini connection failed.") from None
+        if not isinstance(error, _GeminiAPIError):
+            status_code = getattr(error, "status_code", None)
+            response_obj = getattr(error, "response", None)
+            if type(status_code) is not int:
+                raise
+            error = _GeminiAPIError(
+                status_code, getattr(response_obj, "headers", {}), getattr(error, "body", {}),
+            )
+        classified = _classify_gemini_error(error, schema_name, quota)
         error_class = type(classified).__name__
         if tally is not None and classified.retry_after is not None:
             tally.retry_at = max(tally.retry_at, time.monotonic() + classified.retry_after)
         raise classified from None
     finally:
+        _observe_provider_capacity(quota, response_headers, schema_name)
         try:
             quota.settle(reservation, dispatched=dispatched, usage=usage)
         except QuotaCoordinationError:
-            logger.warning("Groq quota settlement unavailable task=%s dispatched=%s", schema_name, dispatched)
+            logger.warning("Gemini quota settlement unavailable task=%s dispatched=%s", schema_name, dispatched)
         actual_total = getattr(usage, "total_tokens", None)
         if tally is not None and type(actual_total) is int and actual_total >= 0:
             tally.actual_total_tokens += actual_total
             tally.usage_reports += 1
-        logger.info("Groq outcome task=%s model=%s dispatched=%s duration_seconds=%.3f "
+        logger.info("Gemini outcome task=%s model=%s dispatched=%s duration_seconds=%.3f "
                     "error=%s actual_prompt=%s actual_completion=%s actual_total=%s",
                     schema_name, model, dispatched, time.monotonic() - started, error_class,
                     getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None),
@@ -367,60 +534,53 @@ def request_structured(
     choices = getattr(response, "choices", None)
     finish_reason = getattr(choices[0], "finish_reason", None) if choices else None
     if finish_reason == "length":
-        logger.info("Groq completion task=%s error=LLMTruncatedResponseError", schema_name)
-        raise LLMTruncatedResponseError("Groq reached the completion token limit.")
+        logger.info("Gemini completion task=%s error=LLMTruncatedResponseError", schema_name)
+        raise LLMTruncatedResponseError("Gemini reached the completion token limit.")
     if finish_reason != "stop":
-        logger.info("Groq completion task=%s error=incomplete", schema_name)
-        raise LLMResponseError("Groq did not return a completed response.")
+        logger.info("Gemini completion task=%s error=incomplete", schema_name)
+        raise LLMResponseError("Gemini did not return a completed response.")
     content = getattr(getattr(choices[0], "message", None), "content", None)
     if not isinstance(content, str) or not content.strip():
-        logger.info("Groq completion task=%s error=empty", schema_name)
-        raise LLMResponseError("Groq returned empty structured content.")
+        logger.info("Gemini completion task=%s error=empty", schema_name)
+        raise LLMResponseError("Gemini returned empty structured content.")
     return content
 
 
-def _register_cooldown(quota: ProviderQuota | SharedProviderQuota, error: APIStatusError, task: str) -> float:
-    delay = retry_delay(error.response.headers)
+def _register_cooldown(quota: ProviderQuota | SharedProviderQuota, error: _GeminiAPIError, task: str) -> float:
+    delay = retry_delay(error.headers)
     try:
         return quota.cooldown(delay)
     except QuotaCoordinationError:
-        logger.warning("Groq shared cooldown publication unavailable task=%s", task)
+        logger.warning("Gemini shared cooldown publication unavailable task=%s", task)
         return delay
 
 
-def _classify_sdk_error(error: GroqError, task: str, quota: ProviderQuota | SharedProviderQuota) -> LLMError:
-    if isinstance(error, APITimeoutError):
-        return LLMTimeoutError("The Groq request timed out.")
-    if isinstance(error, APIConnectionError):
-        return LLMConnectionError("The Groq connection failed.")
-    if isinstance(error, APIStatusError):
-        _log_provider_status_error(error)
-        if isinstance(error, RateLimitError) or error.status_code == 429:
-            delay = _register_cooldown(quota, error, task)
-            logger.warning("Groq rate limit task=%s retry_after_seconds=%.3f", task, delay)
-            return LLMRateLimitError("Groq rate-limited the request.", retry_after=delay)
-        code = _safe_provider_error_code(error)
-        if error.status_code in {401, 403} or code == "invalid_api_key":
-            return LLMAuthenticationError("Groq credentials or model permissions were rejected.")
-        if code == "context_length_exceeded":
-            return LLMInputLimitError("Groq rejected the request length.")
-        if code == "json_validate_failed":
-            _log_failed_generation_shape(error, task)
-            return LLMProviderJSONError("Groq could not produce schema-valid output.")
-        if 400 <= error.status_code < 500 and error.status_code not in {408, 409}:
-            return LLMProviderRejectedError("Groq rejected the request.")
-        delay = None
-        if error.response.headers.get("retry-after") is not None:
-            delay = _register_cooldown(quota, error, task)
-            logger.info("Groq cooldown task=%s retry_after_seconds=%.3f", task, delay)
-        if error.status_code == 408:
-            return LLMTimeoutError("The Groq request timed out.", retry_after=delay)
-        return LLMProviderError("Groq could not serve the request.", retry_after=delay)
-    return LLMProviderRejectedError("The Groq SDK rejected the request.")
+def _classify_gemini_error(error: _GeminiAPIError, task: str,
+                           quota: ProviderQuota | SharedProviderQuota) -> LLMError:
+    _log_provider_status_error(error)
+    details = error.body.get("error") if isinstance(error.body, dict) else None
+    code = details.get("status") if isinstance(details, dict) else None
+    if error.status_code == 429:
+        delay = _register_cooldown(quota, error, task)
+        logger.warning("Gemini rate limit task=%s retry_after_seconds=%.3f", task, delay)
+        return LLMRateLimitError("Gemini rate-limited the request.", retry_after=delay)
+    if error.status_code in {401, 403}:
+        return LLMAuthenticationError("Gemini credentials or model permissions were rejected.")
+    if error.status_code == 413:
+        return LLMInputLimitError("Gemini rejected the request length.")
+    if 400 <= error.status_code < 500 and error.status_code not in {408, 409}:
+        return LLMProviderRejectedError("Gemini rejected the request.")
+    delay = None
+    if error.headers.get("retry-after") is not None:
+        delay = _register_cooldown(quota, error, task)
+        logger.info("Gemini cooldown task=%s retry_after_seconds=%.3f", task, delay)
+    if error.status_code == 408:
+        return LLMTimeoutError("The Gemini request timed out.", retry_after=delay)
+    return LLMProviderError(f"Gemini could not serve the request ({code or 'provider_error'}).", retry_after=delay)
 
 
 def _provider_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Keep structural keywords for Groq. Local Pydantic enforces value bounds."""
+    """Keep structural keywords for Gemini. Local Pydantic enforces value bounds."""
     structural = {"type", "required", "additionalProperties", "$ref", "enum", "anyOf", "items"}
     result = {key: value for key, value in schema.items() if key in structural}
     for key in ("$defs", "properties"):
@@ -464,11 +624,11 @@ def parse_response_json(content: str) -> Any:
             content, object_pairs_hook=_unique_json_object, parse_constant=_invalid_json_constant,
         )
     except (ValueError, RecursionError) as error:
-        logger.info("Groq JSON parsing failed error_class=%s", type(error).__name__)
-        raise LLMJSONParseError("Groq returned invalid structured JSON.") from None
+        logger.info("Gemini JSON parsing failed error_class=%s", type(error).__name__)
+        raise LLMJSONParseError("Gemini returned invalid structured JSON.") from None
 
 
-def _log_failed_generation_shape(error: APIStatusError, schema_name: str) -> None:
+def _log_failed_generation_shape(error: _GeminiAPIError, schema_name: str) -> None:
     """Diagnose rejected output without printing or accepting its private content."""
     body = error.body if isinstance(error.body, dict) else {}
     details = body.get("error")
@@ -486,7 +646,7 @@ def _log_failed_generation_shape(error: APIStatusError, schema_name: str) -> Non
             shape = "duplicate_keys"
         except (ValueError, RecursionError):
             shape = "invalid_json"
-    logger.warning("Groq rejected generation: task=%s shape=%s", schema_name, shape)
+    logger.warning("Gemini rejected generation: task=%s shape=%s", schema_name, shape)
 
 
 # Only static, source-reviewed messages may be logged. Never log raw Pydantic input.
@@ -579,15 +739,16 @@ def request_model(
             include_url=False,
         )
         logger.error(
-            "Groq response validation failed: task=%s "
-            "response_model=%s error_count=%d error_types=%s rules=%s",
+            "Gemini response validation failed: task=%s "
+            "response_model=%s error_count=%d error_types=%s paths=%s rules=%s",
             schema_name,
             response_model.__name__,
             error.error_count(),
             [item["type"] for item in validation_errors[:10]],
+            [list(item["loc"]) for item in validation_errors[:10]],
             [_safe_validation_rule(item) for item in validation_errors[:10]],
         )
-        raise LLMSemanticError("Groq returned invalid structured content.") from None
+        raise LLMSemanticError("Gemini returned invalid structured content.") from None
 
 
 def request_model_before_deadline(
@@ -608,7 +769,7 @@ def request_model_before_deadline(
             response_model, system_prompt=system_prompt, data=data, schema_name=schema_name,
             max_input_bytes=max_input_bytes, max_completion_tokens=max_completion_tokens,
             max_response_bytes=max_response_bytes, reasoning_effort=reasoning_effort,
-            timeout_seconds=min(GROQ_REQUEST_TIMEOUT_SECONDS, max(0.0, deadline - time.monotonic())),
+            timeout_seconds=min(GEMINI_REQUEST_TIMEOUT_SECONDS, max(0.0, deadline - time.monotonic())),
         ),
         deadline, schema_name,
     )

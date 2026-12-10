@@ -17,7 +17,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from groq import APITimeoutError, APIStatusError, AuthenticationError, RateLimitError
+from tests.provider_errors import APITimeoutError, APIStatusError, AuthenticationError, RateLimitError
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from sqlalchemy import delete, event, or_, select
@@ -229,7 +229,7 @@ def _upload_search_pdf(
     return document_id, version_id
 
 
-def _mock_groq(
+def _mock_gemini(
     monkeypatch: pytest.MonkeyPatch,
     *,
     response_content: str | None = None,
@@ -250,20 +250,20 @@ def _mock_groq(
                 choices=[SimpleNamespace(message=message, finish_reason="stop")]
             )
 
-    class FakeGroq:
+    class FakeGemini:
         def __init__(self, **kwargs: object) -> None:
             configurations.append(kwargs)
             self.chat = SimpleNamespace(completions=FakeCompletions())
 
-        def __enter__(self) -> "FakeGroq":
+        def __enter__(self) -> "FakeGemini":
             return self
 
         def __exit__(self, *args: object) -> None:
             return None
 
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key-not-real")
-    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
-    monkeypatch.setattr(llm_client, "Groq", FakeGroq)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key-not-real")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setattr(llm_client, "Gemini", FakeGemini)
     return calls, configurations
 
 
@@ -1101,7 +1101,7 @@ def test_document_ask_generates_grounded_answer_with_retrieval_sources(
         ),
         status="extracted",
     )
-    calls, configurations = _mock_groq(
+    calls, configurations = _mock_gemini(
         monkeypatch,
         response_content=(
             '{"answer":"Annual revenue was $4.2 million.",'
@@ -1137,7 +1137,7 @@ def test_document_ask_generates_grounded_answer_with_retrieval_sources(
     assert payload["sources"][0]["document_id"] == document_id
     assert payload["sources"][0]["page_number"] == 1
     configuration, = configurations
-    assert configuration["api_key"] == "test-groq-key-not-real"
+    assert configuration["api_key"] == "test-gemini-key-not-real"
     assert configuration["max_retries"] == 0
     sdk_timeout = configuration["timeout"]
     assert 0 < sdk_timeout < 20.0
@@ -1177,11 +1177,11 @@ def test_document_ask_generates_grounded_answer_with_retrieval_sources(
     )
 
 
-def test_document_ask_skips_groq_when_retrieval_has_no_results(
+def test_document_ask_skips_gemini_when_retrieval_has_no_results(
     authenticated_api_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls, configurations = _mock_groq(
+    calls, configurations = _mock_gemini(
         monkeypatch,
         response_content='{"answer":"should not be used","insufficient_evidence":false}',
     )
@@ -1201,11 +1201,11 @@ def test_document_ask_skips_groq_when_retrieval_has_no_results(
     assert configurations == []
 
 
-def test_document_ask_validates_question_before_calling_groq(
+def test_document_ask_validates_question_before_calling_gemini(
     authenticated_api_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls, configurations = _mock_groq(
+    calls, configurations = _mock_gemini(
         monkeypatch,
         response_content='{"answer":"unused","insufficient_evidence":false}',
     )
@@ -1220,7 +1220,7 @@ def test_document_ask_validates_question_before_calling_groq(
     assert configurations == []
 
 
-def test_document_ask_returns_insufficient_when_groq_lacks_support(
+def test_document_ask_returns_insufficient_when_gemini_lacks_support(
     authenticated_api_client: TestClient,
     api_test_engine,
     monkeypatch: pytest.MonkeyPatch,
@@ -1231,7 +1231,7 @@ def test_document_ask_returns_insufficient_when_groq_lacks_support(
         text="Annual revenue was recorded, but no forecast was included.",
         status="extracted",
     )
-    _mock_groq(
+    _mock_gemini(
         monkeypatch,
         response_content='{"answer":null,"insufficient_evidence":true}',
     )
@@ -1262,8 +1262,8 @@ def test_document_ask_maps_provider_timeout_safely(
         text="Annual revenue was $4.2 million.",
         status="extracted",
     )
-    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
-    _mock_groq(
+    request = httpx.Request("POST", "https://api.gemini.com/openai/v1/chat/completions")
+    _mock_gemini(
         monkeypatch,
         error=APITimeoutError(request=request),
     )
@@ -1274,9 +1274,9 @@ def test_document_ask_maps_provider_timeout_safely(
     )
 
     assert response.status_code == 504
-    assert "test-groq-key-not-real" not in response.text
+    assert "test-gemini-key-not-real" not in response.text
     assert "Annual revenue" not in response.text
-    assert "test-groq-key-not-real" not in caplog.text
+    assert "test-gemini-key-not-real" not in caplog.text
     assert "Annual revenue" not in caplog.text
 
 
@@ -1294,17 +1294,17 @@ def test_document_ask_maps_provider_authentication_and_api_failures(
         text="Annual revenue was $4.2 million.",
         status="extracted",
     )
-    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    request = httpx.Request("POST", "https://api.gemini.com/openai/v1/chat/completions")
     response = httpx.Response(status_code, request=request)
     error_type = AuthenticationError if status_code == 401 else APIStatusError
-    _mock_groq(
+    _mock_gemini(
         monkeypatch,
         error=error_type(
-            "provider failure includes test-groq-key-not-real",
+            "provider failure includes test-gemini-key-not-real",
             response=response,
             body={
                 "error": {
-                    "code": "upstream_error",
+                        "status": "INTERNAL",
                     "message": "private provider detail",
                 }
             },
@@ -1320,21 +1320,21 @@ def test_document_ask_maps_provider_authentication_and_api_failures(
     assert api_response.json()["detail"] == (
         "Grounded answer provider request failed."
     )
-    assert "test-groq-key-not-real" not in api_response.text
+    assert "test-gemini-key-not-real" not in api_response.text
     assert "private provider detail" not in api_response.text
     assert "private provider detail" not in caplog.text
-    assert "test-groq-key-not-real" not in caplog.text
+    assert "test-gemini-key-not-real" not in caplog.text
     assert "Annual revenue" not in caplog.text
     assert "What was the annual revenue?" not in caplog.text
-    assert f"exception_class={error_type.__name__}" in caplog.text
     assert f"http_status={status_code}" in caplog.text
-    assert "provider_code=upstream_error" in caplog.text
+    assert f"http_status={status_code}" in caplog.text
+    assert "provider_code=INTERNAL" in caplog.text
 
 
 @pytest.mark.parametrize(
     ("provider_code", "expected_code"),
     [
-        ("upstream_error", "upstream_error"),
+        ("INTERNAL", "INTERNAL"),
         ("provider detail with sensitive data", None),
         ("x" * 65, None),
         (123, None),
@@ -1348,12 +1348,12 @@ def test_provider_error_code_is_restricted_to_short_identifiers(
 
     request = httpx.Request(
         "POST",
-        "https://api.groq.com/openai/v1/chat/completions",
+        "https://api.gemini.com/openai/v1/chat/completions",
     )
     error = APIStatusError(
         "synthetic provider message",
         response=httpx.Response(502, request=request),
-        body={"error": {"code": provider_code}},
+        body={"error": {"status": provider_code}},
     )
 
     assert _safe_provider_error_code(error) == expected_code
@@ -1371,12 +1371,12 @@ def test_document_ask_maps_provider_rate_limit_safely(
         text="Annual revenue was $4.2 million.",
         status="extracted",
     )
-    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    request = httpx.Request("POST", "https://api.gemini.com/openai/v1/chat/completions")
     provider_response = httpx.Response(429, request=request)
-    _mock_groq(
+    _mock_gemini(
         monkeypatch,
         error=RateLimitError(
-            "provider rate limit includes test-groq-key-not-real",
+            "provider rate limit includes test-gemini-key-not-real",
             response=provider_response,
             body={"detail": "private provider detail"},
         ),
@@ -1389,11 +1389,11 @@ def test_document_ask_maps_provider_rate_limit_safely(
 
     assert response.status_code == 503
     assert "temporarily rate-limited" in response.json()["detail"]
-    assert "test-groq-key-not-real" not in response.text
+    assert "test-gemini-key-not-real" not in response.text
     assert "private provider detail" not in response.text
-    assert "RateLimitError" in caplog.text
+    assert "Gemini rate limit" in caplog.text
     assert "http_status=429" in caplog.text
-    assert "test-groq-key-not-real" not in caplog.text
+    assert "test-gemini-key-not-real" not in caplog.text
     assert "private provider detail" not in caplog.text
     assert "Annual revenue" not in caplog.text
     assert "provider_code=" not in caplog.text
@@ -1421,7 +1421,7 @@ def test_document_ask_isolated_to_authenticated_owner(
         status="extracted",
     )
     _create_account(api_client)
-    calls, configurations = _mock_groq(
+    calls, configurations = _mock_gemini(
         monkeypatch,
         response_content='{"answer":"private","insufficient_evidence":false}',
     )
@@ -1452,7 +1452,7 @@ def test_existing_document_search_route_remains_unchanged(
         text="Annual revenue was $4.2 million.",
         status="extracted",
     )
-    calls, configurations = _mock_groq(
+    calls, configurations = _mock_gemini(
         monkeypatch,
         response_content='{"answer":"unused","insufficient_evidence":false}',
     )

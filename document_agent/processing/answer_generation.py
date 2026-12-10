@@ -1,4 +1,4 @@
-"""Grounded answer generation using the configured Groq chat model."""
+"""Grounded answer generation using the configured Gemini chat model."""
 
 import json
 import time
@@ -32,15 +32,19 @@ class AnswerGenerationError(RuntimeError):
 
 
 class AnswerGenerationConfigurationError(AnswerGenerationError):
-    """Raised when required Groq configuration is missing."""
+    """Raised when required Gemini configuration is missing."""
 
 
 class AnswerGenerationTimeoutError(AnswerGenerationError):
-    """Raised when the Groq request exceeds its configured timeout."""
+    """Raised when the Gemini request exceeds its configured timeout."""
 
 
 class AnswerGenerationRateLimitError(AnswerGenerationError):
-    """Raised when Groq rejects the request due to rate limiting."""
+    """Raised when Gemini rejects the request due to rate limiting."""
+
+
+class AnswerGenerationBudgetError(AnswerGenerationError):
+    """Raised when a grounded request cannot fit its configured budget."""
 
 
 class AnswerGenerationProviderError(AnswerGenerationError):
@@ -106,11 +110,14 @@ def generate_grounded_answer(
                 "additionalProperties": False,
             },
             max_completion_tokens=MAX_COMPLETION_TOKENS,
+            max_input_bytes=ANSWER_INPUT_BYTES,
         )
     except llm_client.LLMConfigurationError:
         raise AnswerGenerationConfigurationError from None
     except llm_client.LLMTimeoutError:
         raise AnswerGenerationTimeoutError from None
+    except llm_client.LLMInputLimitError:
+        raise AnswerGenerationBudgetError from None
     except llm_client.LLMRateLimitError:
         raise AnswerGenerationRateLimitError from None
     except llm_client.LLMError:

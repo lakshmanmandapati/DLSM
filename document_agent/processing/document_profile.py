@@ -20,7 +20,8 @@ Quote = Annotated[str, StringConstraints(min_length=1, max_length=360, pattern=r
 ClassificationStatus = Literal["identified", "mixed", "uncertain", "unknown"]
 PageStatus = Literal["examined", "partially_examined", "blank", "unreadable", "missing", "unprocessed"]
 FailureReason = Literal[
-    "configuration", "timeout", "rate_limit", "admission_deferred", "provider", "provider_rejected",
+    "configuration", "timeout", "rate_limit", "admission_deferred", "provider_cooldown",
+    "provider", "provider_rejected",
     "input_limit", "output_limit",
     "invalid_response", "invalid_evidence", "invalid_section",
 ]

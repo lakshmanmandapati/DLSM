@@ -38,9 +38,9 @@ class SharedProviderQuota:
 
     @staticmethod
     def _scope() -> str:
-        scope = os.getenv("GROQ_QUOTA_SCOPE", "").strip()
-        if not _SCOPE_PATTERN.fullmatch(scope) or scope.startswith("gsk_") or scope == os.getenv("GROQ_API_KEY"):
-            raise ValueError("Set GROQ_QUOTA_SCOPE to a non-secret allowance identifier.")
+        scope = os.getenv("GEMINI_QUOTA_SCOPE", "").strip()
+        if not _SCOPE_PATTERN.fullmatch(scope) or scope == os.getenv("GEMINI_API_KEY"):
+            raise ValueError("Set GEMINI_QUOTA_SCOPE to a non-secret allowance identifier.")
         return scope
 
     @staticmethod
@@ -95,9 +95,11 @@ class SharedProviderQuota:
         self, prompt: int, completion: int, *, deadline: float, check: Callable[[], None],
     ) -> tuple[Reservation | None, str | None, float]:
         scope = self._scope()
-        limits = configured_limits("GROQ_SHARED")
+        limits = configured_limits("GEMINI_SHARED")
         if not limits:
-            raise ValueError("Set at least one positive GROQ_SHARED allowance.")
+            raise ValueError("Set at least one positive GEMINI_SHARED allowance.")
+        if not any(dimension in {"prompt", "total"} for _, _, dimension, _ in limits):
+            raise ValueError("Set GEMINI_SHARED_ITPM, GEMINI_SHARED_TPM, or GEMINI_SHARED_TPD for input admission.")
         reservation = Reservation(prompt, completion, prompt + completion, scope=scope, reservation_id=uuid4())
         oversized = oversized_dimension(reservation, limits)
         if oversized:

@@ -20,7 +20,7 @@ Use the Homebrew command if PostgreSQL was installed that way and needs to be
 started. In the local, ignored `.env`, set `DOCUMENT_LIBRARY_ENV=development`,
 `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, and
 `POSTGRES_DEV_DATABASE`. Keep the separate `POSTGRES_TEST_DATABASE` set to
-`document_library_test` for integration tests. Set `GROQ_API_KEY`, `GROQ_MODEL`,
+`document_library_test` for integration tests. Set `GEMINI_API_KEY`, `GEMINI_MODEL`,
 and the shared allowances below before starting the API or intelligence worker.
 Keep `INTELLIGENT_OCR_ENABLED` at the setting used for your current extraction workflow.
 
@@ -42,6 +42,15 @@ uv run python main.py
 PYTHONPATH="$PWD" uv run streamlit run frontend/app.py
 ```
 
+The CLI also accepts direct commands to import files from `incoming/`, list
+catalogue documents, and inspect a document by ID:
+
+```bash
+uv run python main.py import meeting-notes.txt report.pdf
+uv run python main.py list
+uv run python main.py inspect 4
+```
+
 ## Check the database
 
 ```bash
@@ -53,15 +62,18 @@ DOCUMENT_LIBRARY_ENV=development uv run alembic current
 ```
 
 The repository head and final installed revision should both be
-`0008_provider_quota`. The revision after `0007_document_intelligence` creates
-the provider scope and reservation tables.
+`0011_research_continuations`. Revision `0008_provider_quota` creates
+the provider scope and reservation tables; later revisions add reusable
+verified facts and durable research checkpoints.
 
 ## Process document intelligence
 
-Apply migration `0008_provider_quota` before starting the updated
-workers. The default worker performs extraction. Run an intelligence worker in
+Apply the current schema before starting the updated workers. Revision
+`0008_provider_quota` provides shared quota coordination, `0009_verified_knowledge`
+stores reusable validated research facts, and `0010`–`0011` persist research
+runs and continuations. The default worker performs extraction. Run an intelligence worker in
 a separate terminal to profile committed pages independently of extraction.
-It uses the existing `GROQ_API_KEY` and `GROQ_MODEL` settings.
+It uses the existing `GEMINI_API_KEY` and `GEMINI_MODEL` settings.
 
 ```bash
 DOCUMENT_LIBRARY_ENV=development uv run alembic upgrade head
@@ -81,22 +93,22 @@ batch while the worker holds its renewable lease. Requeued or interrupted jobs
 start again from the canonical source because the current schema stores only
 published profiles.
 
-### Configure the shared Groq allowance
+### Configure the shared Gemini allowance
 
-Use the same PostgreSQL database and `GROQ_QUOTA_SCOPE` in the API and every
+Use the same PostgreSQL database and `GEMINI_QUOTA_SCOPE` in the API and every
 intelligence worker that draws from the same provider allowance. The scope is
-a non-secret identifier, for example `groq-organization`. Reuse it across keys
+a non-secret identifier, for example `gemini-organization`. Reuse it across keys
 and models that draw from the same allowance. A scope can coordinate processes
 connected to its PostgreSQL database.
 
 | Setting | Rolling allowance |
 | --- | --- |
-| `GROQ_SHARED_RPM` | Requests per minute |
-| `GROQ_SHARED_RPD` | Requests per day |
-| `GROQ_SHARED_TPM` | Total tokens per minute |
-| `GROQ_SHARED_TPD` | Total tokens per day |
-| `GROQ_SHARED_ITPM` | Input tokens per minute |
-| `GROQ_SHARED_OTPM` | Output tokens per minute |
+| `GEMINI_SHARED_RPM` | Requests per minute |
+| `GEMINI_SHARED_RPD` | Requests per day |
+| `GEMINI_SHARED_TPM` | Total tokens per minute |
+| `GEMINI_SHARED_TPD` | Total tokens per day |
+| `GEMINI_SHARED_ITPM` | Input tokens per minute |
+| `GEMINI_SHARED_OTPM` | Output tokens per minute |
 
 Set each applicable allowance to the capacity allocated to this installation.
 Use zero for dimensions the installation does not coordinate, and set at least
@@ -110,10 +122,45 @@ the existing reservation and cooldown rows.
 Each process has four dispatch slots. PostgreSQL serializes admission per scope
 and commits the reservation before any network request. Requests in flight,
 confirmed use, and unknown use all hold capacity. Settlement keeps the greater
-of the estimated reservation and reported usage. An interrupted reservation
+of the estimated reservation and reported usage; this is the locally charged
+reservation, not actual provider usage or provider-reported remaining capacity.
+Actual usage is separately available in response usage fields when Gemini returns
+them, and remaining-capacity headers inform reset and cooldown decisions. An interrupted reservation
 remains charged through the dispatch deadline, a five-minute grace period, and
 the applicable rolling window. Cooldown updates retain the later reset time.
 Unavailable coordination defers work before dispatch.
+
+Provider calls retain task-specific completion caps: query understanding uses
+1,536 tokens, research extraction 2,048, document profiling 4,096, answer
+generation 1,024, and association review 1,536. Research source windows are
+adapted to the configured input allowance. The per-request serialized-payload
+ceiling is 8,192 bytes, and estimated input tokens carry a 25% plus 32-token
+reserve margin. Query understanding and a later
+extraction can still exceed one 8,000 TPM minute together, so the coordinator
+preserves the cursor and waits for capacity rather than dropping required
+structured output or forcing those stages into one window. Requests too large
+for an empty window fail explicitly before dispatch. Completed batches persist
+their execution cursor and validated records; an API restart resumes from that
+checkpoint and retries only the unfinished batch.
+
+### Prepare GPT-OSS token estimation
+
+The locked `tiktoken` dependency provides the `o200k_harmony` encoding
+definition. Download its vocabulary once during setup while network access is
+available:
+
+```bash
+uv sync --locked
+TIKTOKEN_CACHE_DIR="$HOME/.cache/data-gym" uv run python -c 'import tiktoken; print(tiktoken.get_encoding("o200k_harmony").name)'
+```
+
+This prints `o200k_harmony` and prepares the `o200k_base.tiktoken` vocabulary
+under `~/.cache/data-gym/`. Set `TIKTOKEN_CACHE_DIR=~/.cache/data-gym` in the
+application environment. Request processing reads only this prepared resource
+and never downloads it. If the package or resource is unavailable, estimation
+uses the offline heuristic. Harmony estimates include the structured schema, a
+25% reserve margin and 32 framing tokens, but do not reproduce Gemini's
+server-side formatting exactly.
 
 ## Backfill existing intelligence
 
@@ -147,7 +194,7 @@ page text.
 ## Run Document Intelligence research
 
 Use the **Document Intelligence** page in React. Research uses the
-`0008_provider_quota` schema. Check the expected head without a database
+`0011_research_continuations` schema. Check the expected head without a database
 connection with `uv run alembic heads`. Check the installed revision with
 `DOCUMENT_LIBRARY_ENV=development uv run alembic current` and upgrade the
 development database if needed. Follow repository approval requirements before
@@ -156,7 +203,7 @@ automated PostgreSQL access or migrations.
 The API and background workers use `DOCUMENT_LIBRARY_ENV`, `POSTGRES_HOST`,
 `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, and the relevant
 `POSTGRES_DEV_DATABASE` or `POSTGRES_TEST_DATABASE`. Research and intelligence
-use `GROQ_API_KEY`, `GROQ_MODEL`, and the shared quota settings. Set optional `VITE_RESEARCH_POLL_MS` in
+use `GEMINI_API_KEY`, `GEMINI_MODEL`, and the shared quota settings. Set optional `VITE_RESEARCH_POLL_MS` in
 the React environment to change the one-second polling interval
 (350–10,000 ms). Vite proxies `/api` to port 8000 in development.
 `VITE_API_BASE_URL` can override the proxy prefix.
@@ -199,9 +246,9 @@ per-run and 48 MiB global accounting limit, with 128 recent events per run.
 Capacity limits return controlled errors, and an oversized result can
 interrupt a run with earlier validated pages still available. Expiry removes
 the result and continuation. A short-lived owner-scoped expiry marker can
-produce HTTP 410. An API restart or development reload clears runs and their
-results, so the user must submit again. The advisory lock does not provide
-cross-host coordination or persistence.
+produce HTTP 410. Requests, activity, validated pages, source proofs, and
+continuation cursors are persisted for restart recovery. The advisory lock still
+requires one API process on one host; it does not provide cross-host coordination.
 
 Each submission or explicit continuation runs up to two research batches
 before offering another continuation. Recorded activity is emitted at real

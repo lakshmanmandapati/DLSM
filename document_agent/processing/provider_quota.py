@@ -1,18 +1,22 @@
 """Rolling provider allowance calculations and an isolated in-memory ledger."""
 
+import hashlib
 import math
 import os
 import re
 import threading
 import time
+import tempfile
+from functools import lru_cache
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-# Groq may enforce these dimensions independently.
+# Gemini may enforce these dimensions independently.
 _LIMITS = (
     ("RPM", 60, "requests"), ("RPD", 86_400, "requests"),
     ("TPM", 60, "total"), ("TPD", 86_400, "total"),
@@ -24,8 +28,68 @@ _DURATION_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3_600, "d": 86_400}
 _TOKEN_PARTS = re.compile(r"[a-zA-Z]+|[0-9]+|[ \t]+|[^a-zA-Z0-9 \t]")
 
 
+_HARMONY_ENCODING_URL = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
+_ESTIMATE_SAFETY_FACTOR = 1.25
+_ESTIMATE_FRAMING_MARGIN = 32
+
+
+@lru_cache(maxsize=1)
+def _cached_gpt_oss_encoding() -> Any | None:
+    """Load o200k_harmony only when its vocabulary is already cached locally."""
+    try:
+        import tiktoken
+    except ImportError:
+        return None
+    if "TIKTOKEN_CACHE_DIR" in os.environ:
+        cache_dir = os.environ["TIKTOKEN_CACHE_DIR"]
+    elif "DATA_GYM_CACHE_DIR" in os.environ:
+        cache_dir = os.environ["DATA_GYM_CACHE_DIR"]
+    else:
+        cache_dir = str(Path(tempfile.gettempdir()) / "data-gym-cache")
+    if not cache_dir:
+        return None
+    cache_key = hashlib.sha1(_HARMONY_ENCODING_URL.encode()).hexdigest()
+    if not (Path(cache_dir).expanduser() / cache_key).is_file():
+        return None
+    try:
+        return tiktoken.get_encoding("o200k_harmony")
+    except (OSError, ValueError, ImportError):
+        return None
+
+
+def estimate_chat_input_tokens(
+    system_prompt: str, user_payload: str, response_schema: str, *, model: str,
+) -> int:
+    """Estimate chat and schema tokens, including Harmony framing where available.
+
+    Gemini performs provider-side serialization, so this is an admission estimate,
+    not a claim that local tokenization exactly matches its prompt accounting.
+    """
+    if model.startswith("openai/gpt-oss-"):
+        encoding = _cached_gpt_oss_encoding()
+        if encoding is not None:
+            messages = (
+                "<|start|>system<|message|>" + system_prompt + "<|end|>"
+                "<|start|>user<|message|>" + user_payload + "<|end|>"
+                "<|start|>assistant"
+            )
+            # Structured response metadata is sent outside the message body by
+            # Gemini's API. Count its serialized schema and allow a small explicit
+            # framing margin for that provider envelope.
+            estimate = len(encoding.encode(messages, disallowed_special=())) + len(
+                encoding.encode(response_schema, disallowed_special=())
+            ) + 16
+        else:
+            estimate = estimate_input_tokens(system_prompt + user_payload + response_schema)
+    else:
+        # Include schema bytes in the same text estimate for models without a
+        # known local tokenizer. Keep the same explicit reserve margin.
+        estimate = estimate_input_tokens(system_prompt + user_payload + response_schema)
+    return math.ceil(estimate * _ESTIMATE_SAFETY_FACTOR) + _ESTIMATE_FRAMING_MARGIN
+
+
 def estimate_input_tokens(serialized: str) -> int:
-    """Estimate framing and text conservatively without a model tokenizer."""
+    """Fallback estimate using text runs and literal structure boundaries."""
     return 32 + sum(
         math.ceil(len(part) / (2 if part.isdigit() else 3))
         if part.isascii() and part.isalnum()
@@ -103,7 +167,7 @@ class ProviderQuota:
         self, prompt: int, completion: int, *,
         deadline: float = math.inf, check: Callable[[], None] | None = None,
     ) -> tuple[Reservation | None, str | None, float]:
-        limits = configured_limits("GROQ_LOCAL")
+        limits = configured_limits("GEMINI_LOCAL")
         reservation = Reservation(prompt, completion, prompt + completion)
         oversized = oversized_dimension(reservation, limits)
         if oversized:

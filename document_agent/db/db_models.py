@@ -52,6 +52,63 @@ class ProviderQuotaReservationModel(Base):
     settled: Mapped[bool] = mapped_column(Boolean)
 
 
+class ResearchRunModel(Base):
+    """Durable public run state; private execution continuations remain server-side."""
+
+    __tablename__ = "research_runs"
+    __table_args__ = (
+        CheckConstraint("revision > 0", name="ck_research_runs_revision"),
+        CheckConstraint("restart_count >= 0", name="ck_research_runs_restart_count"),
+        Index("ix_research_runs_owner_expiry", "owner_id", "expires_at"),
+        Index(
+            "uq_research_runs_owner_idempotency", "owner_id", "idempotency_key", unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    session_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key: Mapped[UUID | None] = mapped_column()
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    request: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    events: Mapped[list] = mapped_column(JSONB, nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    commands: Mapped[list] = mapped_column(JSONB, nullable=False)
+    purpose: Mapped[str | None] = mapped_column(String(16))
+    work_purpose: Mapped[str | None] = mapped_column(String(16))
+    continuation_token: Mapped[str | None] = mapped_column(String(64))
+    plan: Mapped[dict | None] = mapped_column(JSONB)
+    pending_result: Mapped[dict | None] = mapped_column(JSONB)
+    preview: Mapped[dict | None] = mapped_column(JSONB)
+    preview_proof: Mapped[dict | None] = mapped_column(JSONB)
+    preview_plan: Mapped[dict | None] = mapped_column(JSONB)
+    pages: Mapped[list] = mapped_column(JSONB, nullable=False)
+    page_proofs: Mapped[list] = mapped_column(JSONB, nullable=False)
+    page_plans: Mapped[list] = mapped_column(JSONB, nullable=False)
+    answer_status: Mapped[str | None] = mapped_column(String(32))
+    error: Mapped[dict | None] = mapped_column(JSONB)
+    restart_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+
+
+class ResearchContinuationModel(Base):
+    __tablename__ = "research_continuations"
+    __table_args__ = (
+        Index("ix_research_continuations_expiry", "expires_at"),
+    )
+
+    token: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    plan_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class UserModel(Base):
     __tablename__ = "users"
     __table_args__ = (
@@ -335,6 +392,35 @@ class DocumentIntelligenceModel(Base):
     coverage_status: Mapped[str | None] = mapped_column(String(24))
     search_vector: Mapped[str | None] = mapped_column(TSVECTOR)
     search_metadata: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class VerifiedKnowledgeModel(Base):
+    """Source-bound observations published after canonical evidence validation."""
+
+    __tablename__ = "verified_knowledge"
+    __table_args__ = (
+        CheckConstraint("source_signature IS NOT NULL", name="ck_verified_knowledge_source"),
+        Index("ix_verified_knowledge_lookup", "owner_id", "version_id", "field_key"),
+    )
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    document_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    version_id: Mapped[int] = mapped_column(
+        ForeignKey("versions.id", ondelete="CASCADE", name="fk_verified_knowledge_version"), nullable=False,
+    )
+    source_signature: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_pages: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_rows: Mapped[int] = mapped_column(Integer, nullable=False)
+    record_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    field_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    field_label: Mapped[str] = mapped_column(String(120), nullable=False)
+    field_metadata: Mapped[dict] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    observation: Mapped[dict] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    producer_revision: Mapped[str] = mapped_column(String(80), nullable=False)
+    validation_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    coverage_complete: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    unresolved_fields: Mapped[list[str]] = mapped_column(JSONB(none_as_null=True), nullable=False)
 
 
 class ProcessingJobModel(Base):

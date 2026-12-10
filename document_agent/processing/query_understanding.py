@@ -9,6 +9,7 @@ from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from document_agent.processing import llm_client
 from document_agent.processing.contextual_index import normalize_index_value
+from document_agent.processing.field_semantics import normalize_field_label
 from document_agent.processing.document_profile import ProfileModel
 
 
@@ -33,7 +34,9 @@ ShortText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\x00]*$")
 ]
 
-MAX_PLANNING_COMPLETION_TOKENS = 3_072
+# The bounded interpretation schema needs room for a multi-step plan but not a
+# full prose answer. This caps its reservation while retaining structured output.
+MAX_PLANNING_COMPLETION_TOKENS = 1_536
 MAX_PLANNING_INPUT_BYTES = 12_000
 MAX_PLANNING_RESPONSE_BYTES = 16_000
 _COUNT_FUNCTIONS = {"count", "count_distinct"}
@@ -354,7 +357,7 @@ def _plain_catalogue_request(question: str) -> QueryUnderstanding | None:
 
 
 def understand_query(question: str, *, has_explicit_selection: bool) -> QueryUnderstanding:
-    """Route simple catalogue queries locally and interpret other questions with Groq."""
+    """Route simple catalogue queries locally and interpret other questions with Gemini."""
     # Explicit selections may conflict with a question referring to the whole
     # library. Leave those questions to the existing interpretation path.
     if not has_explicit_selection:
@@ -381,7 +384,24 @@ def understand_query(question: str, *, has_explicit_selection: bool) -> QueryUnd
                 for item in error.errors(include_input=False, include_context=False, include_url=False)[:10]
             ]
         logger.warning("Query interpretation failed semantic validation: rules=%s", rules)
-        raise llm_client.LLMSemanticError("Groq returned an invalid query interpretation.") from None
+        raise llm_client.LLMSemanticError("Gemini returned an invalid query interpretation.") from None
+    # A request to list one document-level identifier has one reported value
+    # per version unless the model explicitly identified row-level records or
+    # the question adds constraints that can change the grain.
+    if (
+        understanding.record_grain in {"unspecified", "records"}
+        and "listing" in understanding.intents
+        and len(understanding.requested_fields) == 1
+        and understanding.requested_fields[0].value_type in {"identifier", "text", "unknown"}
+        and _document_identifier_field(understanding.requested_fields[0].name)
+        and not _row_level_subject(understanding.record_subject)
+        and not (
+            understanding.filters or understanding.temporal_constraints
+            or understanding.document_requirements or understanding.group_by
+            or understanding.aggregations or understanding.comparison
+        )
+    ):
+        understanding = understanding.model_copy(update={"record_grain": "reported_per_version"})
     logger.warning(
         "Query interpretation: primary=%s secondary=%s fields=%d aggregations=%d "
         "completeness=%s format=%s ambiguity_count=%d",
@@ -390,6 +410,24 @@ def understand_query(question: str, *, has_explicit_selection: bool) -> QueryUnd
         understanding.completeness, understanding.output.format, len(understanding.ambiguities),
     )
     return understanding
+
+
+_DOCUMENT_IDENTIFIER = re.compile(
+    r"\b(?:invoice|ack(?:nowledg(?:e)?ment)?|contract|policy|purchase order|po|"
+    r"receipt|order|reference|document|urn)\s+(?:number|id)\b",
+)
+_ROW_LEVEL_SUBJECT = re.compile(
+    r"\b(?:line item|row|entry|transaction|participant|attendee|clause|event|payment|asset)\b",
+)
+
+
+def _document_identifier_field(value: str) -> bool:
+    normalized = normalize_field_label(value)
+    return _DOCUMENT_IDENTIFIER.search(normalized) is not None
+
+
+def _row_level_subject(value: str | None) -> bool:
+    return bool(value and _ROW_LEVEL_SUBJECT.search(normalize_index_value(value)))
 
 
 def question_contains_literal(question: str, literal: str) -> bool:

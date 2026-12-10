@@ -1,5 +1,7 @@
 """Offline regression checks for the Phase 8A provider stability patch."""
 
+import json
+import math
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -18,8 +20,8 @@ class ExampleResponse(BaseModel):
 
 @pytest.fixture(autouse=True)
 def synthetic_configuration(monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic-key")
-    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 
 def _request_arguments():
@@ -38,10 +40,10 @@ def test_active_cooldown_blocks_sdk_dispatch_and_expiry_allows_it(monkeypatch):
     def client(**kwargs):
         yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setattr(llm_client, "Gemini", client)
     llm_client._QUOTA.cooldown(20)
     with llm_client.count_provider_requests() as tally:
-        with pytest.raises(llm_client.LLMRateLimitError):
+        with pytest.raises(llm_client.LLMProviderCooldown):
             llm_client.request_model(ExampleResponse, **_request_arguments())
         assert tally.count == 0
         create.assert_not_called()
@@ -71,13 +73,114 @@ def test_executor_propagates_request_tally(monkeypatch):
             )]),
         )))
 
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setattr(llm_client, "Gemini", client)
     with llm_client.count_provider_requests() as tally:
         result = llm_client.request_model_before_deadline(
             ExampleResponse, deadline=time.monotonic() + 5, **_request_arguments(),
         )
         assert result.answer == "ok"
         assert tally.count == 1
+
+
+def test_gpt_oss_estimator_counts_harmony_messages_schema_and_envelope(monkeypatch):
+    class SyntheticEncoding:
+        def encode(self, text, *, disallowed_special=()):
+            return text.split()
+
+    monkeypatch.setattr(provider_quota, "_cached_gpt_oss_encoding", lambda: SyntheticEncoding())
+    system = "system instruction"
+    user = '{"question":"synthetic question"}'
+    schema = '{"type":"object","required":["answer"]}'
+    estimate = provider_quota.estimate_chat_input_tokens(
+            system, user, schema, model="openai/gpt-oss-20b",
+    )
+    framed = (
+        "<|start|>system<|message|>" + system + "<|end|>"
+        "<|start|>user<|message|>" + user + "<|end|>"
+        "<|start|>assistant"
+    )
+    base = len(framed.split()) + len(schema.split()) + 16
+    assert estimate == math.ceil(base * 1.25) + 32
+
+
+def test_supported_gpt_oss_tokenizer_initializes_from_prepared_resource():
+    encoding = provider_quota._cached_gpt_oss_encoding()
+    assert encoding is not None and encoding.name == "o200k_harmony"
+    system, user, schema = "Return structured records.", '{"question":"Who?"}', '{"type":"object"}'
+    estimate = provider_quota.estimate_chat_input_tokens(
+            system, user, schema, model="openai/gpt-oss-20b",
+    )
+    framed = (
+        "<|start|>system<|message|>" + system + "<|end|>"
+        "<|start|>user<|message|>" + user + "<|end|>"
+        "<|start|>assistant"
+    )
+    base = len(encoding.encode(framed, disallowed_special=())) + len(
+        encoding.encode(schema, disallowed_special=()),
+    ) + 16
+    assert estimate == math.ceil(base * 1.25) + 32
+
+
+def test_gpt_oss_token_estimator_falls_back_without_cached_vocab(monkeypatch):
+    monkeypatch.setattr(provider_quota, "_cached_gpt_oss_encoding", lambda: None)
+    system, user, schema = "system", '{"rows":[1,2]}', '{"type":"object"}'
+    estimate = provider_quota.estimate_chat_input_tokens(
+        system, user, schema, model="gemini-3.5-flash-lite",
+    )
+    assert estimate == math.ceil(
+        provider_quota.estimate_input_tokens(system + user + schema) * 1.25,
+    ) + 32
+
+
+def test_tokenizer_does_not_use_a_nonselected_cached_directory(monkeypatch):
+    import tiktoken
+
+    selected = "/synthetic/not-prepared"
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", selected)
+    monkeypatch.setenv("DATA_GYM_CACHE_DIR", "/synthetic/other-prepared")
+    load = Mock(side_effect=AssertionError("Tokenizer initialization could download a resource."))
+    monkeypatch.setattr(tiktoken, "get_encoding", load)
+    provider_quota._cached_gpt_oss_encoding.cache_clear()
+    assert provider_quota._cached_gpt_oss_encoding() is None
+    load.assert_not_called()
+
+
+def test_reported_historical_reservations_defer_second_synthetic_request(monkeypatch):
+    monkeypatch.setenv("GEMINI_LOCAL_TPM", "8000")
+    quota = provider_quota.ProviderQuota()
+    first, reason, _ = quota.reserve(3656, 3072)
+    assert reason is None and first.total == 6728
+    quota.settle(first, dispatched=True, usage=SimpleNamespace(
+        prompt_tokens=1378, completion_tokens=141, total_tokens=1519,
+    ))
+    second, reason, delay = quota.reserve(3259, 2048)
+    assert second is None and reason == "tpm" and delay > 0
+
+
+def test_reduced_planning_allowance_still_defers_historical_extraction_reservation(monkeypatch):
+    from document_agent.processing.query_understanding import MAX_PLANNING_COMPLETION_TOKENS
+
+    monkeypatch.setenv("GEMINI_LOCAL_TPM", "8000")
+    assert MAX_PLANNING_COMPLETION_TOKENS == 1536
+    quota = provider_quota.ProviderQuota()
+    planning, reason, _ = quota.reserve(3656, MAX_PLANNING_COMPLETION_TOKENS)
+    assert reason is None and planning.total == 5192
+    quota.settle(planning, dispatched=True, usage=SimpleNamespace(
+        prompt_tokens=1378, completion_tokens=141, total_tokens=1519,
+    ))
+    extraction, reason, delay = quota.reserve(3259, 2048)
+    assert extraction is None and reason == "tpm" and delay > 0
+
+
+def test_provider_rate_headers_are_allowlisted_and_numeric():
+    safe = llm_client._safe_rate_limit_headers({
+        "x-ratelimit-remaining-tokens": "0",
+        "x-ratelimit-reset-tokens": "2m59.56s",
+        "retry-after": "2",
+        "authorization": "private-token",
+        "x-ratelimit-limit-tokens": "8K",
+    })
+    assert safe == {"retry-after": "2"}
 
 
 def test_repeated_rate_limits_preserve_unprocessed_cursor(monkeypatch):
@@ -103,10 +206,10 @@ def test_shared_admission_never_falls_back_to_local_dispatch(monkeypatch, kind):
 
     monkeypatch.setattr(shared_provider_quota, "session_scope", unavailable)
     monkeypatch.setattr(llm_client, "_QUOTA", shared_provider_quota.SharedProviderQuota())
-    monkeypatch.setenv("GROQ_QUOTA_SCOPE", "test-organization")
+    monkeypatch.setenv("GEMINI_QUOTA_SCOPE", "test-organization")
     for dimension, *_ in provider_quota._LIMITS:
-        monkeypatch.setenv(f"GROQ_SHARED_{dimension}", "0")
-    monkeypatch.setenv("GROQ_SHARED_TPM", {"database": "99999", "oversized": "1", "configuration": "0"}[kind])
+        monkeypatch.setenv(f"GEMINI_SHARED_{dimension}", "0")
+    monkeypatch.setenv("GEMINI_SHARED_TPM", {"database": "99999", "oversized": "1", "configuration": "0"}[kind])
     error_type = {
         "database": llm_client.LLMAdmissionDeferred,
         "oversized": llm_client.LLMQuotaExceededError,
@@ -136,8 +239,9 @@ def test_shared_admission_rechecks_cancellation_after_database_wait(monkeypatch)
 
     monkeypatch.setattr(quota, "_locked_scope", locked_scope)
     monkeypatch.setattr(llm_client, "_QUOTA", quota)
-    monkeypatch.setenv("GROQ_QUOTA_SCOPE", "test-organization")
-    monkeypatch.setenv("GROQ_SHARED_RPM", "1")
+    monkeypatch.setenv("GEMINI_QUOTA_SCOPE", "test-organization")
+    monkeypatch.setenv("GEMINI_SHARED_RPM", "1")
+    monkeypatch.setenv("GEMINI_SHARED_TPM", "100000")
     create = Mock()
     _mock_create(monkeypatch, create)
     with llm_client.cancel_provider_on(cancelled), llm_client.count_provider_requests() as tally:
@@ -156,11 +260,10 @@ def test_static_validation_messages_are_allowlisted():
 
 def test_provider_429_registers_cooldown_without_retry(monkeypatch):
     import httpx
-    request = httpx.Request("POST", "https://api.groq.com/")
-    error = llm_client.RateLimitError(
-        "synthetic rate limit",
-        response=httpx.Response(429, request=request, headers={"Retry-After": "13"}),
-        body={"error": {"code": "rate_limit_exceeded"}},
+    request = httpx.Request("POST", "https://api.gemini.com/")
+    error = llm_client._GeminiAPIError(
+        429, httpx.Headers({"Retry-After": "13"}),
+        {"error": {"status": "RESOURCE_EXHAUSTED"}},
     )
     create = Mock(side_effect=error)
 
@@ -168,10 +271,10 @@ def test_provider_429_registers_cooldown_without_retry(monkeypatch):
     def client(**kwargs):
         yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setattr(llm_client, "Gemini", client)
     with pytest.raises(llm_client.LLMRateLimitError):
         llm_client.request_model(ExampleResponse, **_request_arguments())
-    with pytest.raises(llm_client.LLMRateLimitError):
+    with pytest.raises(llm_client.LLMProviderCooldown):
         llm_client.request_model(ExampleResponse, **_request_arguments())
     assert create.call_count == 1
 
@@ -189,7 +292,7 @@ def _mock_create(monkeypatch, create):
         assert kwargs["max_retries"] == 0
         yield SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setattr(llm_client, "Gemini", client)
 
 
 def _completion(content='{"answer":"ok"}', *, reason="stop", usage=None):
@@ -201,22 +304,77 @@ def _completion(content='{"answer":"ok"}', *, reason="stop", usage=None):
 def test_local_windows_reject_oversized_and_incorrect_configuration(monkeypatch):
     create = Mock(return_value=_completion())
     _mock_create(monkeypatch, create)
-    monkeypatch.setenv("GROQ_LOCAL_TPM", "128")
+    monkeypatch.setenv("GEMINI_LOCAL_TPM", "128")
     with llm_client.count_provider_requests() as tally:
         with pytest.raises(llm_client.LLMQuotaExceededError):
             llm_client.request_model(ExampleResponse, **_request_arguments())
-        monkeypatch.setenv("GROQ_LOCAL_TPM", "-1")
+        monkeypatch.setenv("GEMINI_LOCAL_TPM", "-1")
         with pytest.raises(llm_client.LLMConfigurationError):
             llm_client.request_model(ExampleResponse, **_request_arguments())
     assert tally.count == tally.deferred == 0
     create.assert_not_called()
 
 
+def test_extraction_windows_shrink_to_configured_token_capacity(monkeypatch):
+    import json
+
+    from document_agent.processing import dynamic_extraction
+    from document_agent.processing.research_result import ResearchTarget
+    from document_agent.processing.research_tools import PageSlice
+    from test_research_execution import plan
+
+    p = plan()
+    target = ResearchTarget(document_id=1, version_id=11, name="Synthetic.txt")
+    page = PageSlice(target, 1, "extracted", 1200, 0, "A" * 1200)
+    serialized_empty = (
+        dynamic_extraction._SYSTEM_PROMPT
+        + json.dumps(dynamic_extraction._data(p, ()), ensure_ascii=False)
+        + json.dumps(llm_client.structured_response_format(
+            dynamic_extraction._SCHEMA_NAME,
+            llm_client._provider_schema(dynamic_extraction.ExtractionResponse.model_json_schema()),
+        ))
+    )
+    minimum = provider_quota.estimate_input_tokens(serialized_empty)
+    monkeypatch.setenv("GEMINI_LOCAL_TPM", str(minimum + p.budget.max_completion_tokens_per_call + 150))
+    fitted = dynamic_extraction.fitting_slices(p, (page,))
+    assert len(fitted) == 1 and 0 < len(fitted[0].text) < len(page.text)
+    assert fitted[0].start == 0 and dynamic_extraction._fits(p, fitted)
+    monkeypatch.setenv("GEMINI_LOCAL_TPM", str(minimum + p.budget.max_completion_tokens_per_call - 1))
+    assert dynamic_extraction.fitting_slices(p, (page,)) == ()
+
+
+def test_shared_admission_requires_configured_input_dimension(monkeypatch):
+    monkeypatch.setenv("GEMINI_QUOTA_SCOPE", "synthetic-budget")
+    for name, *_ in provider_quota._LIMITS:
+        monkeypatch.setenv(f"GEMINI_SHARED_{name}", "0")
+    monkeypatch.setenv("GEMINI_SHARED_RPM", "10")
+    quota = shared_provider_quota.SharedProviderQuota()
+    with pytest.raises(ValueError, match="input admission"):
+        quota.reserve(10, 10, deadline=time.monotonic() + 1, check=lambda: None)
+
+
+def test_legacy_grounded_answer_has_byte_cap_and_explicit_budget_error(monkeypatch):
+    from document_agent.processing.answer_generation import (
+        ANSWER_INPUT_BYTES, AnswerGenerationBudgetError, generate_grounded_answer,
+    )
+
+    observed = []
+
+    def reject(**kwargs):
+        observed.append(kwargs)
+        raise llm_client.LLMQuotaExceededError("synthetic oversize")
+
+    monkeypatch.setattr(llm_client, "request_structured", reject)
+    with pytest.raises(AnswerGenerationBudgetError):
+        generate_grounded_answer("What is reported?", [])
+    assert observed[0]["max_input_bytes"] == ANSWER_INPUT_BYTES
+
+
 def test_reservation_charges_actual_overrun_and_keeps_unknown_or_lower_usage(monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(provider_quota, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    monkeypatch.setenv("GROQ_LOCAL_TPM", "100")
-    monkeypatch.setenv("GROQ_LOCAL_RPD", "2")
+    monkeypatch.setenv("GEMINI_LOCAL_TPM", "100")
+    monkeypatch.setenv("GEMINI_LOCAL_RPD", "2")
     quota = provider_quota.ProviderQuota()
 
     first, _, _ = quota.reserve(30, 20)
@@ -252,7 +410,7 @@ def test_in_flight_dispatch_reserves_quota_before_another_task_can_send(monkeypa
 
     create = Mock(side_effect=send)
     _mock_create(monkeypatch, create)
-    monkeypatch.setenv("GROQ_LOCAL_RPM", "1")
+    monkeypatch.setenv("GEMINI_LOCAL_RPM", "1")
     with ThreadPoolExecutor(max_workers=1) as caller:
         running = caller.submit(llm_client.request_model, ExampleResponse, **_request_arguments())
         try:
@@ -279,7 +437,7 @@ def test_expired_deadline_and_pending_cancellation_do_not_dispatch(monkeypatch):
     closed = Event()
     cancelled = Event()
     create = Mock(return_value=_completion())
-    monkeypatch.setenv("GROQ_LOCAL_RPM", "1")
+    monkeypatch.setenv("GEMINI_LOCAL_RPM", "1")
 
     @contextmanager
     def client(**kwargs):
@@ -296,7 +454,7 @@ def test_expired_deadline_and_pending_cancellation_do_not_dispatch(monkeypatch):
                 llm_client.request_model(ExampleResponse, **_request_arguments())
         return tally
 
-    monkeypatch.setattr(llm_client, "Groq", client)
+    monkeypatch.setattr(llm_client, "Gemini", client)
     with pytest.raises(llm_client.LLMDeadlineError):
         llm_client.request_model_before_deadline(
             ExampleResponse, deadline=time.monotonic() - 1, **_request_arguments(),
@@ -317,20 +475,14 @@ def test_expired_deadline_and_pending_cancellation_do_not_dispatch(monkeypatch):
 def test_rate_limit_uses_exhausted_dimension_reset_and_counts_actual_dispatch(monkeypatch):
     import httpx
 
-    request = httpx.Request("POST", "https://api.groq.com/")
-    create = Mock(side_effect=llm_client.RateLimitError(
-        "synthetic", body={},
-        response=httpx.Response(429, request=request, headers={
-            "Retry-After": "2", "x-ratelimit-remaining-tokens": "0",
-            "x-ratelimit-reset-tokens": "1m2.5s", "x-ratelimit-remaining-requests": "10",
-            "x-ratelimit-reset-requests": "24h",
-        }),
+    create = Mock(side_effect=llm_client._GeminiAPIError(
+        429, httpx.Headers({"Retry-After": "2"}), {},
     ))
     _mock_create(monkeypatch, create)
     with llm_client.count_provider_requests() as tally:
         with pytest.raises(llm_client.LLMRateLimitError) as outcome:
             llm_client.request_model(ExampleResponse, **_request_arguments())
-        assert outcome.value.retry_after == 62.5
+        assert outcome.value.retry_after == 2.0
         assert not isinstance(outcome.value, llm_client.LLMAdmissionDeferred)
         with pytest.raises(llm_client.LLMAdmissionDeferred):
             llm_client.request_model(ExampleResponse, **_request_arguments())
@@ -338,7 +490,7 @@ def test_rate_limit_uses_exhausted_dimension_reset_and_counts_actual_dispatch(mo
 
 
 @pytest.mark.parametrize(("status", "body", "kind"), [
-    (400, {"error": {"code": "json_validate_failed"}}, llm_client.LLMProviderJSONError),
+    (400, {"error": {"status": "INVALID_ARGUMENT"}}, llm_client.LLMProviderRejectedError),
     (400, {}, llm_client.LLMProviderRejectedError),
     (401, {}, llm_client.LLMAuthenticationError),
     (503, {}, llm_client.LLMProviderError),
@@ -346,10 +498,8 @@ def test_rate_limit_uses_exhausted_dimension_reset_and_counts_actual_dispatch(mo
 def test_sdk_failures_are_classified_without_transport_retries(monkeypatch, status, body, kind):
     import httpx
 
-    request = httpx.Request("POST", "https://api.groq.com/")
-    create = Mock(side_effect=llm_client.APIStatusError(
-        "synthetic", response=httpx.Response(status, request=request), body=body,
-    ))
+    request = httpx.Request("POST", "https://api.gemini.com/")
+    create = Mock(side_effect=llm_client._GeminiAPIError(status, httpx.Headers(), body))
     _mock_create(monkeypatch, create)
     with pytest.raises(kind) as outcome:
         llm_client.request_model(ExampleResponse, **_request_arguments())
@@ -402,22 +552,27 @@ def test_sdk_debug_never_logs_private_request_options(monkeypatch, caplog):
     import logging
 
     import httpx
-    from groq import Groq
+    from document_agent.processing.llm_client import _GeminiREST as GeminiClient
 
     def reply(request):
         assert b"private synthetic prompt" in request.content
+        assert request.url.path.endswith("/gemini-3.5-flash-lite:generateContent")
+        assert request.headers["x-goog-api-key"] == "synthetic-key"
+        body = json.loads(request.content)
+        assert body["systemInstruction"]["parts"][0]["text"] == "private synthetic prompt"
+        assert body["generationConfig"]["responseMimeType"] == "application/json"
+        assert "responseJsonSchema" in body["generationConfig"]
         return httpx.Response(200, json={
-            "id": "synthetic", "created": 1, "model": "openai/gpt-oss-20b",
-            "object": "chat.completion",
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": '{"answer":"private synthetic answer"}'}}],
+            "modelVersion": "gemini-3.5-flash-lite",
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": '{"answer":"private synthetic answer"}'}]}, "finishReason": "STOP"}],
         })
 
     def client(**kwargs):
-        return Groq(**kwargs, http_client=httpx.Client(transport=httpx.MockTransport(reply)))
+        return GeminiClient(**kwargs, http_client=httpx.Client(transport=httpx.MockTransport(reply)))
 
-    monkeypatch.setattr(llm_client, "Groq", client)
-    with caplog.at_level(logging.DEBUG, logger="groq._base_client"):
+    monkeypatch.setattr(llm_client, "Gemini", client)
+    with caplog.at_level(logging.DEBUG, logger="httpx"):
         result = llm_client.request_model(ExampleResponse, **{
             **_request_arguments(), "system_prompt": "private synthetic prompt",
         })
@@ -430,7 +585,7 @@ def test_cancelled_in_flight_request_keeps_its_reservation(monkeypatch):
     from threading import Event
 
     dispatched, release, cancelled = Event(), Event(), Event()
-    monkeypatch.setenv("GROQ_LOCAL_RPM", "1")
+    monkeypatch.setenv("GEMINI_LOCAL_RPM", "1")
 
     def create(**kwargs):
         dispatched.set()

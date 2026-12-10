@@ -2,24 +2,30 @@
 
 import hashlib
 import hmac
+import math
 import re
 import secrets
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from collections import deque
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
+from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from document_agent.auth import AuthenticatedPrincipal
-from document_agent.db.database import DatabaseConfigurationError
+from document_agent.db.database import DatabaseConfigurationError, session_scope
+from document_agent.db.db_models import ResearchContinuationModel
 from document_agent.db.postgres_catalogue import PostgresCatalogueError
 from document_agent.documents.catalogue import CatalogueError
 from document_agent.processing import llm_client
 from document_agent.processing.contextual_index import normalize_index_value
+from document_agent.processing.field_semantics import normalize_field_label
 from document_agent.processing.document_profile import Classification, DocumentIntelligenceProfile, LogicalSection, SourceEvidence
 from document_agent.processing.dynamic_extraction import (
     ExtractionBatch, add_context, extract_information, fitting_slices, record_identity,
@@ -40,13 +46,16 @@ from document_agent.processing.source_evidence import standalone_literal
 from document_agent.processing.structured_operations import (
     execute_structured_operations, filter_record, normalize_value, sort_records,
 )
+from document_agent.processing.research_state_codec import decode_state, encode_state
 
 if TYPE_CHECKING:
     from document_agent.processing.answer_generation import AssociationDecision
 
 
-_MAX_BATCHES = 32
-_MAX_VERSIONS = 400
+# Keep exhaustive identifier listings resumable across many small batches.
+# The evidence and record ceilings remain explicit hard bounds for one run.
+_MAX_BATCHES = 60
+_MAX_VERSIONS = 1_000
 _MAX_RECORDS = 4_000
 _MAX_EVIDENCE = 1_000
 _MAX_ISSUES = 250
@@ -94,7 +103,10 @@ class _Document:
     membership_evidence: dict[tuple[int, str], SourceEvidence] = field(default_factory=dict)
     record_ids: set[str] = field(default_factory=set)
     profile_checked: bool = False
+    knowledge_checked: bool = False
     used_profile: bool = False
+    used_knowledge: bool = False
+    saved_fields: set[str] = field(default_factory=set)
     unavailable: bool = False
     extraction_incomplete: bool = False
     finished: bool = False
@@ -140,6 +152,7 @@ class _Run:
     saw_dynamic_extraction: bool = False
     narrative_sampled: bool = False
     association_reviews: dict[object, "AssociationDecision"] = field(default_factory=dict)
+    checkpoint_token: str | None = None
 
     def issue(
         self, code: IssueCode, document: _Document | None = None, *,
@@ -163,6 +176,7 @@ class ResearchSnapshot:
     seal: ManifestSeal | None
     selection: tuple[SelectedVersion, ...] | None
     stamps: tuple[tuple[tuple[int, int], SourceStamp], ...]
+    source_complete: tuple[tuple[int, int], ...]
     manifest: tuple[ResearchTarget, ...]
     finished: tuple[ResearchTarget, ...]
     records: tuple[ResearchRecord, ...]
@@ -195,6 +209,7 @@ class _Batch:
     events: list[ResearchEvent] = field(default_factory=list)
     calls: int = 0
     deferred: int = 0
+    retry_after_seconds: int = 0
     proposed_records: int = 0
     accepted_records: int = 0
     evidence_rejections: int = 0
@@ -231,7 +246,7 @@ class _Batch:
         if self.plan.strategy == "direct" and "read_pages" in approved:
             approved.add("read_version_profiles")
         if self.plan.strategy == "exhaustive" and "enumerate_authorized_versions" in approved:
-            approved.add("prioritize_contextual")
+            approved.update({"prioritize_contextual", "read_version_profiles"})
         if operation not in approved:
             raise ResearchExecutionError("invalid_plan")
         if operation in self.steps:
@@ -259,12 +274,32 @@ class _Batch:
 
 _RUNS: dict[str, _Run] = {}
 _RUN_LOCK = threading.Lock()
+_DURABLE_CHECKPOINTS: ContextVar[bool] = ContextVar("durable_research_checkpoints", default=False)
+
+
+@contextmanager
+def durable_continuation_checkpoints(enabled: bool):
+    """Persist opaque execution cursors only for API runs configured as durable."""
+    token = _DURABLE_CHECKPOINTS.set(enabled)
+    try:
+        yield
+    finally:
+        _DURABLE_CHECKPOINTS.reset(token)
 
 
 def _prune_runs(now: float) -> None:
     for token, run in tuple(_RUNS.items()):
         if now - run.created >= _RUN_LIFETIME_SECONDS:
             del _RUNS[token]
+    if _DURABLE_CHECKPOINTS.get():
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=_RUN_LIFETIME_SECONDS)
+        try:
+            with session_scope() as session, session.begin():
+                session.execute(delete(ResearchContinuationModel).where(
+                    ResearchContinuationModel.expires_at <= cutoff,
+                ))
+        except (DatabaseConfigurationError, SQLAlchemyError):
+            pass
 
 
 def _resume(
@@ -278,11 +313,25 @@ def _resume(
     with _RUN_LOCK:
         _prune_runs(time.monotonic())
         run = _RUNS.get(continuation.token)
+        if run is None and _DURABLE_CHECKPOINTS.get():
+            try:
+                with session_scope() as session:
+                    checkpoint = session.get(ResearchContinuationModel, continuation.token)
+                if (checkpoint is not None and checkpoint.owner_id == plan.scope.owner_id
+                        and checkpoint.plan_fingerprint == fingerprint
+                        and checkpoint.expires_at > datetime.now(timezone.utc)):
+                    restored = decode_state(checkpoint.state)
+                    if isinstance(restored, _Run):
+                        run = restored
+                        run.checkpoint_token = continuation.token
+            except (DatabaseConfigurationError, SQLAlchemyError, OSError, TypeError, ValueError):
+                raise ResearchExecutionError("storage") from None
         if run is None or run.plan.scope.owner_id != plan.scope.owner_id or run.fingerprint != fingerprint:
             raise ResearchExecutionError("invalid_continuation")
         if presentation_only and not run.projected:
             raise ResearchExecutionError("invalid_continuation")
-        del _RUNS[continuation.token]
+        _RUNS.pop(continuation.token, None)
+        run.checkpoint_token = continuation.token
     return run
 
 
@@ -295,6 +344,28 @@ def discard_research_continuation(
         run = _RUNS.get(continuation.token)
         if run and run.plan.scope.owner_id == plan.scope.owner_id and run.fingerprint == fingerprint:
             del _RUNS[continuation.token]
+        if _DURABLE_CHECKPOINTS.get():
+            try:
+                with session_scope() as session, session.begin():
+                    checkpoint = session.get(ResearchContinuationModel, continuation.token)
+                    if checkpoint is not None and checkpoint.owner_id == plan.scope.owner_id:
+                        session.delete(checkpoint)
+            except (DatabaseConfigurationError, SQLAlchemyError):
+                pass
+
+
+def _release_checkpoint(run: _Run) -> None:
+    token = run.checkpoint_token
+    if token is None or not _DURABLE_CHECKPOINTS.get():
+        return
+    try:
+        with session_scope() as session, session.begin():
+            checkpoint = session.get(ResearchContinuationModel, token)
+            if checkpoint is not None and checkpoint.owner_id == run.plan.scope.owner_id:
+                session.delete(checkpoint)
+    except (DatabaseConfigurationError, SQLAlchemyError):
+        pass
+    run.checkpoint_token = None
 
 
 def _save(run: _Run) -> ResearchContinuation | None:
@@ -307,6 +378,18 @@ def _save(run: _Run) -> ResearchContinuation | None:
         ):
             return None
         token = secrets.token_urlsafe(32)
+        if _DURABLE_CHECKPOINTS.get():
+            now_utc = datetime.now(timezone.utc)
+            expires_at = now_utc + timedelta(seconds=max(0, _RUN_LIFETIME_SECONDS - (now - run.created)))
+            try:
+                with session_scope() as session, session.begin():
+                    session.merge(ResearchContinuationModel(
+                        token=token, owner_id=run.plan.scope.owner_id, plan_fingerprint=run.fingerprint,
+                        state=encode_state(run), created_at=now_utc, expires_at=expires_at,
+                    ))
+            except (DatabaseConfigurationError, SQLAlchemyError, OSError, TypeError, ValueError):
+                raise ResearchExecutionError("storage") from None
+            run.checkpoint_token = token
         _RUNS[token] = run
     return ResearchContinuation(token=token)
 
@@ -532,7 +615,7 @@ def _profile_record(
     new_pages = set()
     for field in run.plan.understanding.requested_fields:
         facts = [fact for fact in profile.key_facts
-                 if normalize_index_value(fact.label) == normalize_index_value(field.name)]
+                 if normalize_field_label(fact.label) == normalize_field_label(field.name)]
         if len({fact.value for fact in facts}) != 1:
             return False
         fact = facts[0]
@@ -560,8 +643,12 @@ def _profile_record(
         record_id=record_identity(anchor, scalar=True), document_id=anchor.document_id,
         version_id=anchor.version_id, anchor=anchor, cells=tuple(cells),
     ))
-    for source in windows.values():
-        doc.pages[source.page] = "examined" if len(source.text) == source.length else "partial"
+    for coverage in profile.coverage.page_ranges:
+        page_state = "blank" if coverage.status == "blank" else (
+            "examined" if coverage.status == "examined" else "partial"
+        )
+        for page in range(coverage.start_page, coverage.end_page + 1):
+            doc.pages[page] = page_state
     doc.used_profile = True
     return True
 
@@ -691,7 +778,7 @@ def _membership(run: _Run, doc: _Document) -> bool | None:
 
 
 def _finish(run: _Run, batch: _Batch, doc: _Document, *, inclusion_override: str | None = None) -> None:
-    if run.plan.evidence == "canonical_page_spans" and not doc.used_profile and not any(
+    if run.plan.evidence == "canonical_page_spans" and not (doc.used_profile or doc.used_knowledge) and not any(
         state in {"examined", "partial", "failed"} for state in doc.pages.values()
     ):
         doc.unavailable = True
@@ -729,7 +816,7 @@ def _finish(run: _Run, batch: _Batch, doc: _Document, *, inclusion_override: str
     doc.finished = True
     doc.loaded_window = None
     run.current = None
-    if doc.pages or doc.used_profile:
+    if doc.pages or doc.used_profile or doc.used_knowledge:
         batch.event("source_examined", version_id=doc.target.version_id, count=len(doc.pages))
 
 
@@ -740,10 +827,16 @@ def _extraction_failed(
     retryable = transient or isinstance(error, (llm_client.LLMResponseError, llm_client.LLMOutputLimitError))
     if isinstance(error, llm_client.LLMTimeoutError):
         code = "provider_timeout"
+    elif isinstance(error, llm_client.LLMConfigurationError):
+        code = "provider_configuration"
+    elif isinstance(error, llm_client.LLMProviderCooldown):
+        code = "provider_cooldown"
     elif isinstance(error, llm_client.LLMAdmissionDeferred):
         code = "provider_deferred"
     elif isinstance(error, llm_client.LLMRateLimitError):
         code = "provider_rate_limit"
+    elif isinstance(error, (llm_client.LLMQuotaExceededError, llm_client.LLMInputLimitError)):
+        code = "provider_budget"
     elif isinstance(error, (llm_client.LLMResponseError, llm_client.LLMOutputLimitError)):
         code = "invalid_extraction"
     else:
@@ -781,8 +874,36 @@ def _read_document(run: _Run, batch: _Batch, tools: ResearchTools, doc: _Documen
         _classify_target(run, batch, tools, doc)
         return
     reusable = plan.strategy == "structured" or (
+        plan.strategy == "exhaustive"
+        and plan.understanding.record_grain == "reported_per_version"
+        and bool(plan.understanding.requested_fields)
+    ) or (
         plan.strategy == "targeted" and targeted_scalar_lookup(plan.understanding)
     ) or (plan.strategy == "direct" and _structured_eligible(plan.scope, plan.understanding))
+    if (plan.understanding.requested_fields and not doc.knowledge_checked
+            and doc.stamp is not None and hasattr(tools, "knowledge")):
+        try:
+            saved = tools.knowledge(doc.target, doc.stamp, plan.understanding.requested_fields,
+                                    grain=plan.understanding.record_grain)
+        except _STORAGE_ERRORS:
+            saved = None
+        doc.knowledge_checked = True
+        if saved is not None:
+            for record in saved.records:
+                _admit_record(run, doc, record)
+        if saved is not None and len(saved.records) == 1 and plan.understanding.record_grain == "reported_per_version":
+            doc.saved_fields = {cell.field for cell in saved.records[0].cells if cell.status == "found"}
+        # Reuse a full, source-complete record set. Partial reuse is safe only
+        # for one per-version record because other rows may have missing fields.
+        saved_is_complete = bool(saved and saved.complete and saved.records and all(
+            all(cell.status == "found" for cell in record.cells) for record in saved.records
+        ))
+        if reusable and saved_is_complete:
+            doc.used_knowledge = True
+            doc.extraction_incomplete = False
+            doc.profile_checked = True
+            _finish(run, batch, doc)
+            return
     if reusable and not doc.profile_checked and (
         "read_version_profiles" in batch.steps or len(batch.steps) < plan.budget.max_steps
     ):
@@ -864,35 +985,57 @@ def _read_document(run: _Run, batch: _Batch, tools: ResearchTools, doc: _Documen
         return
 
     if extraction_needed:
+        extraction_plan = plan
+        if doc.saved_fields and len(doc.saved_fields) < len(plan.understanding.requested_fields):
+            missing = tuple(field for field in plan.understanding.requested_fields
+                            if field.name not in doc.saved_fields)
+            extraction_plan = plan.model_copy(update={"understanding": plan.understanding.model_copy(
+                update={"requested_fields": missing},
+            )})
         if any(step.operation == "extract_fields" for step in plan.steps):
             batch.step("extract_fields")
         else:
             # Membership-only plans use their permitted filter step to collect
             # canonical evidence before evaluating the document condition.
             batch.step("filter_records")
-        slices = fitting_slices(plan, tuple(readable))
+        slices = fitting_slices(extraction_plan, tuple(readable))
         if slices and slices[0].page == doc.page and slices[0].start + len(slices[0].text) <= doc.offset:
             page = readable[0]
             trim = doc.offset - page.start
-            slices = fitting_slices(plan, (PageSlice(
+            slices = fitting_slices(extraction_plan, (PageSlice(
                 page.target, page.page, page.status, page.length, doc.offset,
                 page.text[trim:], (page.before + page.text[:trim])[-2:], page.after,
             ),))
         if not slices:
+            try:
+                capacity = llm_client.configured_input_capacity(plan.budget.max_completion_tokens_per_call)
+            except llm_client.LLMConfigurationError:
+                run.issue("provider_configuration", doc, page=doc.page)
+                run.provider_stopped = True
+                raise _StopResearch from None
+            if capacity is not None:
+                run.issue("provider_budget", doc, page=doc.page)
+                run.provider_stopped = True
+                raise _StopResearch from None
             run.run_limited = True
             raise _StopBatch("input_size")
         sources = slices
         if doc.tail is not None and doc.tail.page + 1 == slices[0].page and slices[0].start == 0 and not doc.failures_at_cursor:
             tail_page = (doc.target.version_id, doc.tail.page)
             if tail_page in batch.pages or len(batch.pages) < plan.budget.max_pages:
-                sources = add_context(plan, slices, doc.tail)
+                sources = add_context(extraction_plan, slices, doc.tail)
                 if len(sources) > len(slices):
                     batch.page(*tail_page)
         batch.provider()
         with llm_client.count_provider_requests() as tally:
             try:
-                extraction = extract_information(plan, sources, deadline=batch.deadline)
+                extraction = extract_information(extraction_plan, sources, deadline=batch.deadline)
             except llm_client.LLMError as error:
+                retry_after = getattr(error, "retry_after", None)
+                if retry_after is not None:
+                    batch.retry_after_seconds = max(
+                        batch.retry_after_seconds, math.ceil(retry_after),
+                    )
                 if _extraction_failed(run, doc, error, slices):
                     if llm_client.is_transient_provider_error(error):
                         raise _RetryBatch from None
@@ -903,7 +1046,19 @@ def _read_document(run: _Run, batch: _Batch, tools: ResearchTools, doc: _Documen
             finally:
                 batch.calls += tally.count
                 batch.deferred += tally.deferred
+                batch.retry_after_seconds = max(
+                    batch.retry_after_seconds, math.ceil(tally.retry_after),
+                )
         batch.check()
+        if extraction_plan is not plan:
+            records = []
+            for record in extraction.records:
+                by_field = {cell.field: cell for cell in record.cells}
+                records.append(record.model_copy(update={"cells": tuple(
+                    by_field.get(field.name, ResearchCell(field=field.name, status="not_examined"))
+                    for field in plan.understanding.requested_fields
+                )}))
+            extraction = replace(extraction, records=tuple(records))
         retry_overflow = extraction.more_records and not doc.failures_at_cursor and (
             len(slices) > 1 or len(slices[0].text) > 256
         )
@@ -960,9 +1115,10 @@ def _coverage(run: _Run, reasons: tuple[BudgetReason, ...]) -> ResearchCoverage:
     records_complete = (
         not ranked and run.enumeration_finished and not execution_incomplete
         and plan.understanding.record_grain == "reported_per_version"
-        and all(len(doc.record_ids) == 1 and not doc.unavailable for doc in entries)
+        and all(len(doc.record_ids) <= 1 and not doc.unavailable for doc in entries)
         and all(record.inclusion != "unknown" for record in run.records.values())
-        and all(doc.used_profile or _content_complete(doc) for doc in entries)
+        and all(doc.used_profile or doc.used_knowledge and not doc.extraction_incomplete
+                or _content_complete(doc) for doc in entries)
         and not missing_fields
     )
     catalogue_complete = (
@@ -1038,8 +1194,9 @@ def _project(run: _Run, batch: _Batch) -> None:
 
 
 def _status(run: _Run, coverage: ResearchCoverage) -> RunStatus:
-    terminal = {"provider_unavailable", "invalid_extraction", "provider_timeout",
-                "provider_rate_limit", "provider_deferred", "storage"}
+    terminal = {"provider_unavailable", "provider_configuration", "provider_budget",
+                "invalid_extraction", "provider_timeout",
+                "provider_rate_limit", "provider_deferred", "provider_cooldown", "storage"}
     if (
         run.issue_count and run.plan.evidence == "canonical_page_spans"
         and not run.records and not run.evidence and any(issue.code in terminal for issue in run.issues)
@@ -1075,7 +1232,8 @@ def _status(run: _Run, coverage: ResearchCoverage) -> RunStatus:
         return "partial"
     if run.plan.strategy in {"direct", "combined", "exhaustive"} and (
         run.plan.evidence == "canonical_page_spans"
-        and any(not doc.used_profile and not _content_complete(doc) for doc in run.documents.values())
+        and any(not (doc.used_profile or doc.used_knowledge and not doc.extraction_incomplete)
+                and not _content_complete(doc) for doc in run.documents.values())
     ):
         return "partial"
     return "completed"
@@ -1085,6 +1243,8 @@ def _present(
     run: _Run, batch: _Batch, *, status: RunStatus, continuation: ResearchContinuation | None,
     clarifications: tuple[str, ...] = (), hide: bool = False, offset: int = 0,
 ) -> ResearchResult:
+    if continuation is None:
+        _release_checkpoint(run)
     limit = run.plan.budget.max_results
     preview = (
         item if run.documents[(item.document_id, item.version_id)].finished
@@ -1132,6 +1292,7 @@ def _present(
             batch=run.batches, steps=len(batch.steps), documents=len(batch.documents),
             pages=len(batch.pages), provider_calls=batch.calls,
             provider_deferred=batch.deferred, proposed_records=batch.proposed_records,
+            retry_after_seconds=batch.retry_after_seconds or None,
             accepted_records=batch.accepted_records, evidence_rejections=batch.evidence_rejections,
             merged_records=batch.merged_records, empty_extractions=batch.empty_extractions,
             reused_source_reads=batch.reused_source_reads,
@@ -1146,6 +1307,11 @@ def _present(
         selection=None if hide else run.selection,
         stamps=() if hide else tuple((key, doc.stamp) for key, doc in run.documents.items()
                                     if doc.stamp is not None),
+        source_complete=() if hide else tuple(key for key, doc in run.documents.items()
+            if _content_complete(doc) and not doc.extraction_incomplete
+            and len(doc.record_ids) == 1 and all(
+                cell.status == "found" for identity in doc.record_ids for cell in run.records[identity].cells
+            )),
         manifest=() if hide else manifest, finished=() if hide else finished,
         records=() if hide else rows,
         operations=() if hide else run.operations,

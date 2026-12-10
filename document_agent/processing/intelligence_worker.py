@@ -34,7 +34,7 @@ from document_agent.processing.worker_runtime import (
 
 
 MAX_ATTEMPTS_VARIABLE = "DOCUMENT_INTELLIGENCE_MAX_ATTEMPTS"
-_DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_INTELLIGENCE_ATTEMPTS = 5
 _MAX_IN_CLAIM_WAIT_SECONDS = 65
 _NON_RETRYABLE = {"configuration", "provider_rejected", "input_limit", "output_limit"}
 logger = logging.getLogger("document_agent.intelligence_worker")
@@ -43,7 +43,7 @@ logger = logging.getLogger("document_agent.intelligence_worker")
 def configured_intelligence_attempts() -> int:
     """Use one bounded retry policy across all intelligence worker processes."""
     try:
-        attempts = int(os.getenv(MAX_ATTEMPTS_VARIABLE, str(_DEFAULT_MAX_ATTEMPTS)))
+        attempts = int(os.getenv(MAX_ATTEMPTS_VARIABLE, str(DEFAULT_INTELLIGENCE_ATTEMPTS)))
     except ValueError:
         attempts = 0
     if not 1 <= attempts <= 10:
@@ -56,9 +56,10 @@ def _failed_coverage(coverage: ProcessingCoverage) -> tuple[str, bool]:
         if failure.reason in _NON_RETRYABLE:
             return failure.reason, False
     for failure in coverage.failures:
-        if failure.reason != "admission_deferred":
+        if failure.reason not in {"admission_deferred", "provider_cooldown"}:
             return failure.reason, True
-    return "admission_deferred", True
+    return ("provider_cooldown" if any(failure.reason == "provider_cooldown"
+                                   for failure in coverage.failures) else "admission_deferred"), True
 
 
 def process_intelligence_job(
@@ -106,7 +107,7 @@ def process_intelligence_job(
         except Exception as error:
             logger.error("Unexpected intelligence failure (%s).", type(error).__name__)
 
-        deferred = reason in {"admission_deferred", "cancelled"}
+        deferred = reason in {"admission_deferred", "provider_cooldown", "cancelled"}
         if reason not in {"claim_lost", "published"} and not lost.is_set():
             retry_after = timedelta(seconds=tally.retry_after)
             try:
