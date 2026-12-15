@@ -130,7 +130,7 @@ jobs:
           done
           exit 1
       - if: failure()
-        run: tail -80 /tmp/api.log /tmp/frontend.log
+        run: tail -n 80 /tmp/api.log /tmp/frontend.log
 
   audit:
     name: Dependency audit
