@@ -23,7 +23,7 @@ dependencies = [
     "pillow==13.0.0",
     "psycopg2-binary==2.9.13",
     "pydantic==2.14.1",
-    "pydantic-ai-slim[groq]==1.107.9",
+    "pydantic-ai-slim[groq]==2.81.0",
     "pydantic-settings==2.16.0",
     "pyjwt==2.15.1",
     "pymupdf==1.28.2",
