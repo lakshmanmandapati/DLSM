@@ -1,13 +1,68 @@
-.venv/
+# ======================================================================
+#  Files git must NEVER track.
+#  The most important entry here is `.env` - it holds your API keys and
+#  database password. `.env.example` IS committed, as a template.
+# ======================================================================
+
+# ---- Secrets and local environment ----
 .env
-.env.*
+.env.local
+.env.*.local
 !.env.example
+!.env.local.example
+
+# ---- Python virtual environments ----
+.venv/
+venv/
+env/
+ENV/
+
+# ---- Python build artefacts ----
 __pycache__/
 *.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
 .pytest_cache/
-.streamlit/secrets.toml
-data/
-incoming/
+.mypy_cache/
+.ruff_cache/
 
-# macOS files
+# ---- Uploaded documents ----
+# User content, often large and sometimes confidential. The folder itself is
+# kept (via .gitkeep) so the app has somewhere to write on a fresh clone.
+uploads/*
+!uploads/.gitkeep
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# ---- Node / Next.js ----
+node_modules/
+.next/
+out/
+build/
+.vercel
+
+# ---- Editors and OS noise ----
+.vscode/
+.idea/
+*.swp
 .DS_Store
+Thumbs.db
+
+# ---- Logs ----
+*.log
+npm-debug.log*
+yarn-error.log*
+
+# Playwright artefacts -- traces, screenshots and videos from failed e2e runs.
+# Regenerated on every run and often megabytes each, so they are never
+# committed; CI uploads them as a build artifact instead.
+frontend/test-results/
+frontend/playwright-report/
+frontend/blob-report/
+frontend/.playwright/
+
+# Test coverage output (uploaded to Codecov by CI, never committed)
+coverage/
+.coverage
+coverage.xml

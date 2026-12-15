@@ -1,173 +1,113 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
+  Activity,
   BookOpen,
+  ChevronDown,
   FolderOpen,
-  LayoutDashboard,
-  Loader2,
+  Search,
+  Share2,
   LogOut,
-  Menu,
   MessageSquareText,
-  Upload,
-  X,
+  Moon,
+  Sun,
 } from 'lucide-react'
-import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
+import { Link, NavLink, Outlet, useMatch, useNavigate } from 'react-router-dom'
 import { useAuth } from '../../context/useAuth'
 
+type Theme = 'light' | 'dark'
+
 const NAV_ITEMS = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
-  { to: '/library', label: 'Document Library', icon: FolderOpen, end: false },
-  {
-    to: '/intelligence',
-    label: 'Document Intelligence',
-    icon: MessageSquareText,
-    end: false,
-  },
-  { to: '/upload', label: 'Add Document', icon: Upload, end: false },
+  { to: '/', label: 'Library', icon: FolderOpen, end: true },
+  { to: '/ask', label: 'Ask', icon: MessageSquareText, end: false },
+  { to: '/search', label: 'Search', icon: Search, end: false },
 ] as const
 
+function readTheme(): Theme {
+  try {
+    return localStorage.getItem('document-assistant.theme') === 'dark' ? 'dark' : 'light'
+  } catch {
+    return 'light'
+  }
+}
+
 export function AppShell() {
-  const [mobileOpen, setMobileOpen] = useState(false)
+  const [theme, setTheme] = useState<Theme>(readTheme)
   const [isLoggingOut, setIsLoggingOut] = useState(false)
   const { user, logout } = useAuth()
   const navigate = useNavigate()
+  const isAsk = useMatch('/ask') !== null
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    try { localStorage.setItem('document-assistant.theme', theme) } catch { /* Theme still applies for this session. */ }
+  }, [theme])
 
   async function handleLogout() {
-    if (isLoggingOut) {
-      return
-    }
+    if (isLoggingOut) return
     setIsLoggingOut(true)
     try {
       await logout()
-      setMobileOpen(false)
       navigate('/login', { replace: true })
     } finally {
       setIsLoggingOut(false)
     }
   }
 
-  const sidebarContent = (
-    <div className="flex h-full flex-col justify-between bg-slate-900 px-4 py-6 text-slate-100">
-      <div>
-        <Link
-          to="/"
-          onClick={() => setMobileOpen(false)}
-          className="flex items-center gap-3 rounded-lg px-2 py-1.5 text-white transition hover:bg-slate-800/70"
-        >
-          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-400/30">
-            <BookOpen className="h-5 w-5" />
-          </span>
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold tracking-tight">
-              Document Assistant
-            </p>
-            <p className="truncate text-xs text-slate-400">
-              Personal Library
-            </p>
-          </div>
-        </Link>
-
-        <nav aria-label="Primary" className="mt-8 space-y-1.5">
-          {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={end}
-              onClick={() => setMobileOpen(false)}
-              className={({ isActive }) =>
-                [
-                  'flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition',
-                  isActive
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-300 hover:bg-slate-800 hover:text-white',
-                ].join(' ')
-              }
-            >
-              <Icon className="h-4 w-4 shrink-0" />
-              <span>{label}</span>
-            </NavLink>
-          ))}
-        </nav>
-      </div>
-
-      <div className="border-t border-slate-800 pt-4">
-        <div className="space-y-3">
-          <div className="rounded-lg bg-slate-800/70 px-3 py-2.5">
-            <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
-              Signed in as
-            </p>
-            <p className="mt-0.5 truncate text-sm font-medium text-white">
-              {user?.username ?? 'Account'}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            disabled={isLoggingOut}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-sm font-medium text-slate-200 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {isLoggingOut ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <LogOut className="h-4 w-4" />
-            )}
-            <span>{isLoggingOut ? 'Logging out...' : 'Log out'}</span>
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 lg:flex">
-      {/* Desktop sidebar */}
-      <aside className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:block lg:w-64">
-        {sidebarContent}
-      </aside>
+    <div className={`bg-transparent text-slate-900 ${isAsk ? 'grid h-dvh grid-rows-[auto_minmax(0,1fr)]' : 'min-h-screen'}`}>
+      <header className="sticky top-0 z-30 bg-transparent px-3 py-3 sm:px-6">
+        <div className="mx-auto flex max-w-7xl justify-center">
+          <div className="flex max-w-full items-center gap-1 rounded-full border border-slate-200/80 bg-white/60 p-1.5 shadow-sm backdrop-blur-md sm:gap-2 sm:px-2">
+            <Link to="/" aria-label="Home" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-indigo-700 transition hover:bg-indigo-50">
+              <BookOpen size={20} aria-hidden />
+            </Link>
 
-      {/* Mobile header */}
-      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3 lg:hidden">
-        <Link
-          to="/"
-          className="flex items-center gap-2.5 font-semibold text-slate-900"
-        >
-          <BookOpen className="h-5 w-5 text-indigo-600" />
-          <span className="text-sm">Personal Document Assistant</span>
-        </Link>
-        <button
-          type="button"
-          onClick={() => setMobileOpen((open) => !open)}
-          aria-label={
-            mobileOpen ? 'Close navigation menu' : 'Open navigation menu'
-          }
-          className="rounded-lg p-2 text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
-        >
-          {mobileOpen ? (
-            <X className="h-5 w-5" />
-          ) : (
-            <Menu className="h-5 w-5" />
-          )}
-        </button>
+            <nav aria-label="Primary" className="flex min-w-0 items-center gap-0.5 overflow-x-auto sm:gap-1">
+            {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
+              <NavLink key={to} to={to} end={end} aria-label={label} title={label} className={({ isActive }) => [
+                'flex shrink-0 items-center gap-2 rounded-full px-2.5 py-2 text-sm font-medium transition sm:px-3.5',
+                isActive ? 'bg-white text-indigo-700 shadow-sm ring-1 ring-slate-200' : 'text-slate-600 hover:bg-white/80 hover:text-slate-900',
+              ].join(' ')}>
+                <Icon size={16} aria-hidden />
+                <span className="hidden sm:inline">{label}</span>
+              </NavLink>
+            ))}
+            </nav>
+
+            <button type="button" onClick={() => setTheme((value) => value === 'light' ? 'dark' : 'light')}
+              aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`} title={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-slate-600 transition hover:bg-slate-100 hover:text-slate-900">
+              {theme === 'light' ? <Moon size={18} aria-hidden /> : <Sun size={18} aria-hidden />}
+            </button>
+
+            <details className="group relative shrink-0">
+              <summary className="flex max-w-28 cursor-pointer list-none items-center gap-1 rounded-full px-2.5 py-2 text-sm text-slate-700 transition hover:bg-slate-100 [&::-webkit-details-marker]:hidden sm:max-w-40 sm:gap-2 sm:px-3">
+                <span className="max-w-16 truncate sm:max-w-28">{user?.username ?? 'Account'}</span>
+                <ChevronDown size={15} className="shrink-0 text-slate-500 transition-transform group-open:rotate-180" aria-hidden />
+              </summary>
+              <div className="absolute right-0 top-full z-40 pt-2">
+                <div className="w-44 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg">
+                  <p className="truncate px-3 py-2 text-xs text-slate-500">Signed in as {user?.username ?? 'Account'}</p>
+                  <NavLink to="/status" onClick={(event) => { const menu = event.currentTarget.closest('details'); if (menu) menu.open = false }}
+                    className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">
+                    <Activity size={16} aria-hidden />System status
+                  </NavLink>
+                  <NavLink to="/shares" onClick={(event) => { const menu = event.currentTarget.closest('details'); if (menu) menu.open = false }}
+                    className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">
+                    <Share2 size={16} aria-hidden />Share links
+                  </NavLink>
+                  <button type="button" onClick={() => void handleLogout()} disabled={isLoggingOut}
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-red-600 transition hover:bg-red-50 hover:text-red-700 disabled:opacity-50">
+                    <LogOut size={16} aria-hidden />{isLoggingOut ? 'Logging out…' : 'Log out'}
+                  </button>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
       </header>
-
-      {/* Mobile drawer */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
-          <div
-            className="fixed inset-0 bg-slate-900/50"
-            onClick={() => setMobileOpen(false)}
-            aria-hidden="true"
-          />
-          <aside className="relative z-50 w-64 max-w-[80vw] shrink-0">
-            {sidebarContent}
-          </aside>
-        </div>
-      )}
-
-      {/* Main content */}
-      <main className="min-w-0 flex-1 lg:pl-64">
-        <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          <Outlet />
-        </div>
+      <main className={isAsk ? 'min-h-0 min-w-0' : 'mx-auto min-w-0 max-w-7xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7'}>
+        <Outlet />
       </main>
     </div>
   )

@@ -1,17 +1,16 @@
 import { createContext } from 'react'
+import type { Authorization } from '../api/client'
 import type { UserResponse } from '../types/auth'
 
 export interface AuthContextValue {
-  accessToken: string | null
+  authorization: Authorization | null
   user: UserResponse | null
   isAuthenticated: boolean
   isInitializing: boolean
-  authError: string | null
   sessionMessage: string | null
   login: (username: string, password: string) => Promise<void>
-  register: (username: string, password: string) => Promise<void>
+  register: (username: string, password: string, confirmPassword: string) => Promise<void>
   logout: () => Promise<void>
-  clearSession: (message?: string) => void
   clearMessages: () => void
 }
 

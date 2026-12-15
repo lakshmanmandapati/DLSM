@@ -1,21 +1,14 @@
-export interface LoginRequest {
-  username: string
-  password: string
-}
-
-export interface RegisterRequest {
-  username: string
-  password: string
-}
-
 export interface UserResponse {
-  id: number
+  id: string
   username: string
+  org_id: string
+  is_active: boolean
   created_at: string
+  updated_at: string
 }
 
 export interface LoginResponse {
   access_token: string
-  token_type: 'bearer'
-  expires_at: string
+  refresh_token: string
+  token_type: string
 }

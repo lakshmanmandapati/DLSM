@@ -1,0 +1,54 @@
+[project]
+name = "document_agent"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "alembic==1.20.0",
+    "asyncpg==0.32.0",
+    "bcrypt==4.3.0",
+    "beautifulsoup4==4.15.0",
+    "boto3==1.43.92",
+    "celery==5.6.3",
+    "cryptography==49.0.0",
+    "email-validator==2.3.0",
+    "fastapi==0.143.3",
+    "groq==1.7.0",
+    "httpx==0.28.1",
+    "langdetect==1.0.9",
+    "numpy==2.3.2",
+    "openai==3.31.0",
+    "openpyxl==3.1.5",
+    "passlib[bcrypt]==1.7.4",
+    "pgvector==0.5.1",
+    "pillow==13.0.0",
+    "psycopg2-binary==2.9.13",
+    "pydantic==2.14.1",
+    "pydantic-ai-slim[groq]==1.107.9",
+    "pydantic-settings==2.16.0",
+    "pyjwt==2.15.1",
+    "pymupdf==1.28.2",
+    "pytesseract==0.3.13",
+    "python-docx==1.2.0",
+    "python-dotenv==1.2.4",
+    "python-multipart==0.0.32",
+    "python-pptx==1.0.2",
+    "redis==8.1.0",
+    "sentry-sdk==2.71.0",
+    "sqlalchemy[asyncio]==2.1.4",
+    "tiktoken==0.14.0",
+    "uvicorn[standard]==0.54.0",
+]
+
+[dependency-groups]
+dev = [
+    "aiosqlite==0.21.0",
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "ruff==0.16.7",
+]
+# Hosted and mock embedding providers can skip the local model dependencies.
+local-embeddings = ["sentence-transformers==6.1.0"]
+
+[tool.uv]
+package = false
+default-groups = ["dev", "local-embeddings"]

@@ -1,97 +1,49 @@
 import type {
-  DocumentDetail,
-  DocumentAnswerResponse,
-  DocumentFileType,
-  DocumentSummary,
-  ExtractedPagesResponse,
-  ProcessingStatusResponse,
-  UploadResult,
+  Chunk, ChunkOptions, DocumentRecord, EmbeddingMap, Repository, RepositoryDetail,
+  SearchRequest, SearchResponse,
 } from '../types/document'
-import { apiRequest } from './client'
+import { apiRequest, fetchDownload, query, type Authorization } from './client'
 
-export interface ListDocumentsParams {
-  fileType?: DocumentFileType
-  limit?: number
-  signal?: AbortSignal
-}
+const repositories = '/documents_repositories'
+const documents = '/documents'
 
-export function askDocuments(
-  token: string,
-  question: string,
-): Promise<DocumentAnswerResponse> {
-  return apiRequest<DocumentAnswerResponse>('/documents/ask', {
-    method: 'POST',
-    token,
-    body: { question },
+export const listRepositories = (auth: Authorization, signal?: AbortSignal) =>
+  apiRequest<Repository[]>(repositories + '/', { auth, signal })
+export const getRepository = (auth: Authorization, id: string, signal?: AbortSignal) =>
+  apiRequest<RepositoryDetail>(`${repositories}/${id}`, { auth, signal })
+export const saveRepository = (auth: Authorization, id: string | null, name: string) =>
+  apiRequest<Repository>(id ? `${repositories}/${id}` : repositories + '/', {
+    method: id ? 'PATCH' : 'POST', auth, body: { name },
   })
-}
+export const deleteRepository = (auth: Authorization, id: string) =>
+  apiRequest<void>(`${repositories}/${id}`, { method: 'DELETE', auth })
+export const getEmbeddingMap = (auth: Authorization, id: string, signal?: AbortSignal) =>
+  apiRequest<EmbeddingMap>(`${repositories}/${id}/embedding-map`, { auth, signal })
 
-export function listDocuments(
-  token: string,
-  params: ListDocumentsParams = {},
-): Promise<DocumentSummary[]> {
-  const searchParams = new URLSearchParams()
-  if (params.fileType) {
-    searchParams.set('file_type', params.fileType)
+export const listDocuments = (auth: Authorization, repository: string, signal?: AbortSignal) =>
+  apiRequest<DocumentRecord[]>(documents + '/' + query({ documents_repository_id: repository }), { auth, signal })
+export const getDocument = (auth: Authorization, id: string, signal?: AbortSignal) =>
+  apiRequest<DocumentRecord>(`${documents}/${id}`, { auth, signal })
+export const renameDocument = (auth: Authorization, id: string, filename: string) =>
+  apiRequest<DocumentRecord>(`${documents}/${id}`, { method: 'PATCH', auth, body: { filename } })
+export const deleteDocument = (auth: Authorization, id: string) =>
+  apiRequest<void>(`${documents}/${id}`, { method: 'DELETE', auth })
+export const reindexDocument = (auth: Authorization, id: string, options: ChunkOptions) =>
+  apiRequest<DocumentRecord>(`${documents}/${id}/reindex`, { method: 'POST', auth, body: options })
+export const fetchOriginal = (auth: Authorization, id: string, signal?: AbortSignal) =>
+  fetchDownload(`${documents}/${id}/preview`, auth, signal)
+export const getChunks = (auth: Authorization, id: string, options: { around?: string; start?: number }, signal?: AbortSignal) =>
+  apiRequest<Chunk[]>(`${documents}/${id}/chunks` + query({ window: 5, ...options }), { auth, signal })
+
+export function uploadDocuments(auth: Authorization, files: File[], repository: string, options: ChunkOptions, signal?: AbortSignal) {
+  const form = new FormData()
+  form.set('documents_repository_id', repository)
+  files.forEach((file) => form.append('files', file))
+  for (const [key, value] of Object.entries(options)) {
+    if (value !== undefined) form.set(key, String(value))
   }
-  if (params.limit !== undefined) {
-    searchParams.set('limit', String(params.limit))
-  }
-  const query = searchParams.toString()
-  return apiRequest<DocumentSummary[]>(
-    `/documents${query ? `?${query}` : ''}`,
-    { token, signal: params.signal },
-  )
+  return apiRequest<DocumentRecord[]>('/documents/upload', { method: 'POST', auth, form, signal })
 }
 
-export function inspectDocument(
-  token: string,
-  documentId: number,
-  signal?: AbortSignal,
-): Promise<DocumentDetail> {
-  return apiRequest<DocumentDetail>(`/documents/${documentId}`, {
-    token,
-    signal,
-  })
-}
-
-export function getProcessingStatus(
-  token: string,
-  documentId: number,
-  signal?: AbortSignal,
-): Promise<ProcessingStatusResponse> {
-  return apiRequest<ProcessingStatusResponse>(
-    `/documents/${documentId}/processing-status`,
-    { token, signal },
-  )
-}
-
-export function getExtractedPages(
-  token: string,
-  documentId: number,
-  options: { limit?: number; offset?: number; signal?: AbortSignal } = {},
-): Promise<ExtractedPagesResponse> {
-  const searchParams = new URLSearchParams({
-    limit: String(options.limit ?? 50),
-    offset: String(options.offset ?? 0),
-  })
-  return apiRequest<ExtractedPagesResponse>(
-    `/documents/${documentId}/pages?${searchParams.toString()}`,
-    { token, signal: options.signal },
-  )
-}
-
-export function uploadDocument(
-  token: string,
-  file: File,
-  signal?: AbortSignal,
-): Promise<UploadResult> {
-  const formData = new FormData()
-  formData.append('file', file)
-  return apiRequest<UploadResult>('/documents/upload', {
-    method: 'POST',
-    token,
-    formData,
-    signal,
-  })
-}
+export const searchDocuments = (auth: Authorization, body: SearchRequest, signal?: AbortSignal) =>
+  apiRequest<SearchResponse>('/search/', { method: 'POST', auth, body, signal })

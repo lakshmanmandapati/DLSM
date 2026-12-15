@@ -1,0 +1,24 @@
+import type { ChunkOptions } from '../../types/document'
+
+export function ChunkSettings({ defaults }: { defaults?: ChunkOptions }) {
+  return <details className="ws-details">
+    <summary>Chunking options</summary>
+    <div className="workspace-fields mt-3">
+      <label className="ws-field">Strategy
+        <select name="chunk_strategy" defaultValue={defaults?.chunk_strategy ?? ''}>
+          <option value="">Use default</option>
+          <option value="fixed_size">Fixed size</option>
+          <option value="sentence">Sentence</option>
+          <option value="markdown">Markdown sections</option>
+        </select>
+      </label>
+      <label className="ws-field">Chunk size
+        <input type="number" name="chunk_size" min="50" max="4000" defaultValue={defaults?.chunk_size} placeholder="Default" />
+      </label>
+      <label className="ws-field">Chunk overlap
+        <input type="number" name="chunk_overlap" min="0" max="1000" defaultValue={defaults?.chunk_overlap} placeholder="Default" />
+      </label>
+    </div>
+    <p className="workspace-muted mt-2 text-sm">Overlap must be smaller than the chunk size.</p>
+  </details>
+}

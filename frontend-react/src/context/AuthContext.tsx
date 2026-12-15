@@ -1,176 +1,135 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type ReactNode,
-} from 'react'
-import {
-  getCurrentUser,
-  login as loginApi,
-  logout as logoutApi,
-  register as registerApi,
-} from '../api/auth'
-import { ApiError, setUnauthorizedHandler } from '../api/client'
-import type { UserResponse } from '../types/auth'
-import { AuthContext, type AuthContextValue } from './auth-context'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import * as api from '../api/auth'
+import { ApiError, errorMessage, type Authorization } from '../api/client'
+import type { LoginResponse, UserResponse } from '../types/auth'
+import { AuthContext } from './auth-context'
 
-const TOKEN_STORAGE_KEY = 'document_library_access_token'
-const SESSION_EXPIRED_MESSAGE =
-  'Your session expired or was revoked. Please sign in again.'
+const storageKey = 'document-library.session'
+const expired = 'Your session expired or was revoked. Please sign in again.'
+
+function readSession(): LoginResponse | null {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null')
+    return typeof stored?.access_token === 'string' && typeof stored?.refresh_token === 'string' ? stored : null
+  } catch {
+    return null
+  }
+}
+
+function storeSession(session: LoginResponse | null) {
+  try {
+    if (session) sessionStorage.setItem(storageKey, JSON.stringify(session))
+    else sessionStorage.removeItem(storageKey)
+    sessionStorage.removeItem('document_library_access_token')
+  } catch {
+    // Authentication is still usable in memory when browser storage is unavailable.
+  }
+}
+
+function createSession(initial: LoginResponse, onExpired: () => void) {
+  let pair: LoginResponse | null = initial
+  let rotation: Promise<string | null> | null = null
+  const authorization: Authorization = {
+    token: () => pair?.access_token ?? null,
+    async recover(rejected) {
+      if (!pair) return null
+      if (pair.access_token !== rejected) return pair.access_token
+      if (!rotation) {
+        rotation = api.refresh(pair.refresh_token).then((renewed) => {
+          if (!pair) return null
+          pair = renewed
+          storeSession(pair)
+          return pair.access_token
+        }).catch((error: unknown) => {
+          if (error instanceof ApiError && [400, 401, 403].includes(error.status)) {
+            if (pair) onExpired()
+            return null
+          }
+          throw error
+        }).finally(() => { rotation = null })
+      }
+      return rotation
+    },
+  }
+  return { authorization, getPair: () => pair, close: () => { pair = null } }
+}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [accessToken, setAccessToken] = useState<string | null>(() =>
-    sessionStorage.getItem(TOKEN_STORAGE_KEY),
-  )
+  const [initial] = useState(readSession)
+  const [isInitializing, setInitializing] = useState(Boolean(initial))
   const [user, setUser] = useState<UserResponse | null>(null)
-  const [checkedToken, setCheckedToken] = useState<string | null>(null)
-  const [authError, setAuthError] = useState<string | null>(null)
+  const [authorization, setAuthorization] = useState<Authorization | null>(null)
   const [sessionMessage, setSessionMessage] = useState<string | null>(null)
+  const session = useRef<ReturnType<typeof createSession> | null>(null)
 
-  const clearSession = useCallback((message?: string) => {
-    sessionStorage.removeItem(TOKEN_STORAGE_KEY)
-    setAccessToken(null)
+  const clear = useCallback((message: string) => {
+    session.current?.close()
+    session.current = null
+    storeSession(null)
+    setInitializing(false)
     setUser(null)
-    setCheckedToken(null)
-    setAuthError(null)
-    setSessionMessage(message ?? null)
-  }, [])
-
-  const clearMessages = useCallback(() => {
-    setAuthError(null)
-    setSessionMessage(null)
+    setAuthorization(null)
+    setSessionMessage(message)
   }, [])
 
   useEffect(() => {
-    setUnauthorizedHandler(() => {
-      clearSession(SESSION_EXPIRED_MESSAGE)
-    })
-    return () => {
-      setUnauthorizedHandler(null)
-    }
-  }, [clearSession])
-
-  useEffect(() => {
-    if (!accessToken || checkedToken === accessToken) {
-      return
-    }
-
-    let cancelled = false
-    getCurrentUser(accessToken, { skipUnauthorizedHandler: true })
-      .then((account) => {
-        if (!cancelled) {
-          setUser(account)
-          setCheckedToken(accessToken)
-          setAuthError(null)
-        }
-      })
-      .catch((error: unknown) => {
-        if (cancelled) {
+    if (!initial) return
+    const controller = new AbortController()
+    const restored = session.current ?? createSession(initial, () => clear(expired))
+    session.current = restored
+    async function restore() {
+      if (controller.signal.aborted) return
+      try {
+        const account = await api.getCurrentUser(restored.authorization, controller.signal)
+        if (controller.signal.aborted || session.current !== restored) return
+        setAuthorization(restored.authorization)
+        setUser(account)
+        setInitializing(false)
+      } catch (error) {
+        if (controller.signal.aborted || session.current !== restored) return
+        if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 429) {
+          clear(error.detail)
           return
         }
-        if (error instanceof ApiError && error.status === 401) {
-          clearSession(SESSION_EXPIRED_MESSAGE)
-        } else {
-          // Backend unreachable or temporary 5xx during startup: clear unverified
-          // session state rather than leaving an unverified token active.
-          clearSession(
-            error instanceof ApiError
-              ? error.detail
-              : 'Could not verify your session. Please sign in again.',
-          )
-        }
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [accessToken, checkedToken, clearSession])
-
-  const login = useCallback(async (username: string, password: string) => {
-    setAuthError(null)
-    setSessionMessage(null)
-    try {
-      const session = await loginApi({ username, password })
-      const account = await getCurrentUser(session.access_token, {
-        skipUnauthorizedHandler: true,
-      })
-      sessionStorage.setItem(TOKEN_STORAGE_KEY, session.access_token)
-      setCheckedToken(session.access_token)
-      setUser(account)
-      setAccessToken(session.access_token)
-    } catch (error) {
-      const message =
-        error instanceof ApiError
-          ? error.detail
-          : 'Unable to sign in right now.'
-      setAuthError(message)
-      throw error
-    }
-  }, [])
-
-  const register = useCallback(
-    async (username: string, password: string) => {
-      setAuthError(null)
-      setSessionMessage(null)
-      try {
-        await registerApi({ username, password })
-      } catch (error) {
-        const message =
-          error instanceof ApiError
-            ? error.detail
-            : 'Unable to create your account right now.'
-        setAuthError(message)
-        throw error
+        setInitializing(false)
+        setSessionMessage(errorMessage(error))
       }
-      await login(username, password)
-    },
-    [login],
-  )
+    }
+    queueMicrotask(() => void restore())
+    return () => controller.abort()
+  }, [clear, initial])
 
-  const logout = useCallback(async () => {
-    const token = accessToken
+  async function login(username: string, password: string) {
+    const pair = await api.login(username, password)
+    const next = createSession(pair, () => clear(expired))
+    const account = await api.getCurrentUser(next.authorization)
+    session.current?.close()
+    session.current = next
+    storeSession(next.getPair())
+    setUser(account)
+    setAuthorization(next.authorization)
+  }
+
+  async function register(username: string, password: string, confirmation: string) {
+    await api.register(username, password, confirmation)
+    await login(username, password)
+  }
+
+  async function logout() {
+    const active = session.current
+    const pair = active?.getPair()
     let message = 'You have been signed out.'
-    if (token) {
-      try {
-        await logoutApi(token)
-      } catch {
-        message =
-          'Signed out locally; the API session may already have expired.'
-      }
+    try {
+      if (pair) await api.logout(pair, AbortSignal.timeout(8000))
+    } catch {
+      message = 'Signed out in this browser. The server could not confirm session revocation.'
+    } finally {
+      if (session.current === active) clear(message)
     }
-    clearSession(message)
-  }, [accessToken, clearSession])
+  }
 
-  const isInitializing = Boolean(accessToken && checkedToken !== accessToken)
-
-  const value = useMemo<AuthContextValue>(
-    () => ({
-      accessToken,
-      user,
-      isAuthenticated: Boolean(accessToken && user),
-      isInitializing,
-      authError,
-      sessionMessage,
-      login,
-      register,
-      logout,
-      clearSession,
-      clearMessages,
-    }),
-    [
-      accessToken,
-      user,
-      isInitializing,
-      authError,
-      sessionMessage,
-      login,
-      register,
-      logout,
-      clearSession,
-      clearMessages,
-    ],
-  )
-
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
+  return <AuthContext.Provider value={{
+    authorization, user, isAuthenticated: Boolean(user && authorization), isInitializing,
+    sessionMessage, login, register, logout, clearMessages: () => setSessionMessage(null),
+  }}>{children}</AuthContext.Provider>
 }

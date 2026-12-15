@@ -5,8 +5,8 @@ from uuid import uuid4
 
 from psycopg import IntegrityError
 
-from document_agent.db.database import check_connection as check_connection
-from document_agent.db.database import psycopg_connection
+from document_agent.core.database import check_connection as check_connection
+from document_agent.core.database import psycopg_connection
 
 
 def find_document(document_id: int, environment: str | None = None) -> dict[str, Any] | None:

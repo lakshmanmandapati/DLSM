@@ -2,8 +2,8 @@
 
 from uuid import uuid4
 
-from document_agent.db.database import get_engine, session_scope
-from document_agent.db.db_models import CollectionModel, DocumentModel
+from document_agent.core.database import get_engine, session_scope
+from document_agent.models import CollectionModel, DocumentModel
 
 
 def lookup_document(

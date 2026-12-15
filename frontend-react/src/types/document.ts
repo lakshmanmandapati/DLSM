@@ -1,94 +1,109 @@
-export type DocumentFileType = 'TXT' | 'PDF' | 'CSV' | 'MD'
-
-export type DocumentStatus = 'available' | 'archived' | 'processing'
-
-export type ProcessingStatus =
-  | 'not_queued'
-  | 'pending'
-  | 'running'
-  | 'completed'
-  | 'failed'
-
-export type ExtractedPageStatus = 'extracted' | 'ocr_extracted' | 'unreadable'
-
-export interface DocumentSummary {
-  id: number
-  owner_document_number: number
+export interface Repository {
+  id: string
   name: string
-  file_type: DocumentFileType
+  org_id: string
+  created_at: string
+  updated_at: string
+}
+
+export interface RepositoryDetail extends Repository {
+  document_count: number
+  ready_count: number
+}
+
+export interface DocumentProgress {
+  stage?: string
+  pages_done?: number
+  total_pages?: number
+  embedded?: number
+  total?: number
+  resume_at?: string
+  reason?: string
+}
+
+export interface DocumentRecord {
+  id: string
+  documents_repository_id: string
+  filename: string
+  file_type: string
   file_size: number
-  sha256: string | null
-  imported_at: string
-  status: DocumentStatus
-  page_count: number | null
-  collection_id: number | null
-  collection_name: string | null
-  description: string | null
+  status: string
+  version: number
+  meta_data: {
+    title?: string
+    page_count?: number
+    word_count?: number
+    chunk_count?: number
+    processing_seconds?: number
+    chunk_strategy?: ChunkStrategy
+    chunk_size?: number
+    chunk_overlap?: number
+    quarantined?: boolean
+    progress?: DocumentProgress
+    [key: string]: unknown
+  }
+  error_message: string | null
+  attempts: number
+  created_at: string
+  updated_at: string
 }
 
-export interface DocumentVersion {
-  id: number
-  document_id: number
-  version_number: number
-  file_size: number
-  sha256: string | null
-  imported_at: string
-  page_count: number | null
+export type ChunkStrategy = 'fixed_size' | 'sentence' | 'markdown'
+export interface ChunkOptions {
+  chunk_strategy?: ChunkStrategy
+  chunk_size?: number
+  chunk_overlap?: number
 }
 
-export interface DocumentDetail extends DocumentSummary {
-  versions: DocumentVersion[]
-  preview: string | null
-  preview_message: string | null
-  preview_truncated: boolean
+export interface Chunk {
+  id: string
+  chunk_index: number
+  page_number: number | null
+  content: string
 }
 
-export interface ProcessingStatusResponse {
-  document_id: number
-  version_number: number | null
-  status: ProcessingStatus
-  attempt_count: number
-  created_at: string | null
-  started_at: string | null
-  completed_at: string | null
-  error_summary: string | null
+export interface SearchRequest {
+  query: string
+  documents_repository_id?: string
+  document_id?: string
+  document_ids?: string[]
+  top_k?: number
+  min_score?: number
 }
 
-export interface ExtractedPageResponse {
-  page_number: number
-  extracted_text: string | null
-  status: ExtractedPageStatus
-  error_summary: string | null
+export interface SearchResult {
+  chunk_id: string
+  document_id: string
+  filename: string
+  page_number: number | null
+  chunk_index: number
+  content: string
+  score: number
+  meta_data: Record<string, unknown>
+  match_type: string | null
+  rerank_score: number | null
 }
 
-export interface ExtractedPagesResponse {
-  document_id: number
-  version_number: number | null
+export interface SearchResponse {
+  query: string
+  results: SearchResult[]
+  count: number
+  took_seconds: number
+}
+
+export interface EmbeddingPoint {
+  chunk_id: string
+  document_id: string
+  filename: string
+  snippet: string
+  x: number
+  y: number
+  z: number
+}
+
+export interface EmbeddingMap {
+  points: EmbeddingPoint[]
   total: number
-  offset: number
-  limit: number
-  pages: ExtractedPageResponse[]
-}
-
-export interface UploadResult {
-  status: 'imported'
-  message: string
-  document: DocumentSummary
-}
-
-export interface DocumentAnswerSource {
-  document_id: number
-  document_name: string
-  page_number: number
-  passage: string
-}
-
-export interface DocumentAnswerResponse {
-  answer: string | null
-  insufficient_evidence: boolean
-  sources: DocumentAnswerSource[]
-}
-
-export interface ApiErrorPayload {
-  detail?: string
+  truncated: boolean
+  explained_variance: number[]
 }

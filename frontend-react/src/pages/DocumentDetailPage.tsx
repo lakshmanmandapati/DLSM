@@ -1,581 +1,211 @@
-import { AlertCircle, ArrowLeft, FileWarning, RefreshCw } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
-import { ApiError } from '../api/client'
-import {
-  getExtractedPages,
-  getProcessingStatus,
-  inspectDocument,
-} from '../api/documents'
-import { DocumentMetadata } from '../components/documents/DocumentMetadata'
-import { DocumentPreview } from '../components/documents/DocumentPreview'
+import { canReindexDocument, isProcessing, readChunkSettings } from '../utils/documentOptions'
+import { useEffect, useRef, useState } from 'react'
+import { Download, Eye } from 'lucide-react'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { downloadFile, type Authorization } from '../api/client'
+import { deleteDocument, fetchOriginal, getChunks, getDocument, reindexDocument, renameDocument } from '../api/documents'
+import { ChunkSettings } from '../components/documents/ChunkSettings'
 import { DocumentStatusBadge } from '../components/documents/DocumentStatusBadge'
-import { DocumentTypeBadge } from '../components/documents/DocumentTypeBadge'
-import { ExtractedPages } from '../components/documents/ExtractedPages'
-import { ProcessingStatusPanel } from '../components/documents/ProcessingStatusPanel'
+import { Empty, Loading, PageHeading, Problem } from '../components/workspace/Workspace'
 import { useAuth } from '../context/useAuth'
-import type {
-  DocumentDetail,
-  ExtractedPagesResponse,
-  ProcessingStatusResponse,
-} from '../types/document'
+import { useAction } from '../hooks/useAction'
+import { useResource } from '../hooks/useResource'
+import type { DocumentRecord } from '../types/document'
 import { formatDateTime, formatFileSize } from '../utils/documentFormat'
 
-const PAGE_LIMIT = 50
-const POLL_INTERVAL_MS = 3000
-
-function parseDocumentId(rawId: string | undefined): number | null {
-  if (!rawId || !/^[1-9]\d*$/.test(rawId)) {
-    return null
-  }
-  const parsed = Number(rawId)
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
-}
-
-interface LoadedDocumentState {
-  forId: number
-  document: DocumentDetail
-}
-
-interface DocumentErrorState {
-  forId: number
-  status: number
-  message: string
-}
-
-interface LoadedProcessingState {
-  forId: number
-  data: ProcessingStatusResponse
-}
-
-interface ProcessingErrorState {
-  forId: number
-  status: number
-  message: string
-}
-
-interface LoadedPagesState {
-  forId: number
-  offset: number
-  data: ExtractedPagesResponse
-}
-
-interface PagesErrorState {
-  forId: number
-  message: string
-}
+const textTypes = new Set(['txt', 'csv', 'md', 'markdown', 'html', 'htm', 'eml'])
+const imageTypes = new Set(['png', 'jpg', 'jpeg', 'bmp', 'gif', 'tiff'])
+const passageWindow = 11
 
 export function DocumentDetailPage() {
-  const { id } = useParams<{ id: string }>()
-  const { accessToken } = useAuth()
-  const parsedId = parseDocumentId(id)
+  const { id } = useParams()
+  const { authorization } = useAuth()
+  return authorization && id ? <DocumentDetail key={id} auth={authorization} id={id} /> : null
+}
 
-  const [loadedDoc, setLoadedDoc] = useState<LoadedDocumentState | null>(null)
-  const [docError, setDocError] = useState<DocumentErrorState | null>(null)
-  const [isDocRefreshing, setIsDocRefreshing] = useState(false)
+function DocumentDetail({ auth, id }: { auth: Authorization; id: string }) {
+  const resource = useResource(id, (signal) => getDocument(auth, id, signal), isProcessing)
+  const action = useAction()
+  const navigate = useNavigate()
+  const [params, setParams] = useSearchParams()
+  const [preview, setPreview] = useState(false)
+  const document = resource.data
+  const repository = document?.documents_repository_id
+  const busyDocument = document ? isProcessing(document) : false
+  const progress = document?.meta_data.progress
+  const paused = document?.status === 'pending' && progress?.stage === 'paused'
+  const around = params.get('chunk') ?? undefined
+  const requestedStart = Number(params.get('start') || 0)
+  const start = Number.isInteger(requestedStart) && requestedStart >= 0 && requestedStart <= 2_147_483_647 ? requestedStart : 0
+  const page = Number(params.get('page') || 0)
 
-  const [loadedStatus, setLoadedStatus] =
-    useState<LoadedProcessingState | null>(null)
-  const [statusError, setStatusError] = useState<ProcessingErrorState | null>(
-    null,
-  )
-  const [isStatusRefreshing, setIsStatusRefreshing] = useState(false)
-
-  const [pageOffsetState, setPageOffsetState] = useState<{
-    forId: number
-    offset: number
-  } | null>(null)
-  const [loadedPages, setLoadedPages] = useState<LoadedPagesState | null>(null)
-  const [pagesError, setPagesError] = useState<PagesErrorState | null>(null)
-  const [isPagesLoading, setIsPagesLoading] = useState(false)
-
-  const docRequestIdRef = useRef(0)
-  const docAbortRef = useRef<AbortController | null>(null)
-
-  const statusRequestIdRef = useRef(0)
-  const statusAbortRef = useRef<AbortController | null>(null)
-
-  const pagesRequestIdRef = useRef(0)
-  const pagesAbortRef = useRef<AbortController | null>(null)
-
-  const currentPageOffset =
-    parsedId !== null && pageOffsetState?.forId === parsedId
-      ? pageOffsetState.offset
-      : 0
-
-  const fetchDocumentDetail = useCallback(
-    (token: string, documentId: number): (() => void) => {
-      docAbortRef.current?.abort()
-      const controller = new AbortController()
-      docAbortRef.current = controller
-      const requestId = docRequestIdRef.current + 1
-      docRequestIdRef.current = requestId
-
-      inspectDocument(token, documentId, controller.signal)
-        .then((result) => {
-          if (docRequestIdRef.current !== requestId) {
-            return
-          }
-          setLoadedDoc({ forId: documentId, document: result })
-          setDocError(null)
-        })
-        .catch((error: unknown) => {
-          if (controller.signal.aborted || docRequestIdRef.current !== requestId) {
-            return
-          }
-          if (error instanceof ApiError) {
-            setDocError({
-              forId: documentId,
-              status: error.status,
-              message: error.detail,
-            })
-          } else {
-            setDocError({
-              forId: documentId,
-              status: 0,
-              message: 'Could not load document details right now.',
-            })
-          }
-        })
-        .finally(() => {
-          if (docRequestIdRef.current === requestId) {
-            setIsDocRefreshing(false)
-          }
-        })
-
-      return () => {
-        controller.abort()
-      }
-    },
-    [],
-  )
-
-  const fetchStatus = useCallback(
-    (token: string, documentId: number): (() => void) => {
-      statusAbortRef.current?.abort()
-      const controller = new AbortController()
-      statusAbortRef.current = controller
-      const requestId = statusRequestIdRef.current + 1
-      statusRequestIdRef.current = requestId
-
-      getProcessingStatus(token, documentId, controller.signal)
-        .then((result) => {
-          if (statusRequestIdRef.current !== requestId) {
-            return
-          }
-          setLoadedStatus({ forId: documentId, data: result })
-          setStatusError(null)
-        })
-        .catch((error: unknown) => {
-          if (
-            controller.signal.aborted ||
-            statusRequestIdRef.current !== requestId
-          ) {
-            return
-          }
-          if (error instanceof ApiError) {
-            setStatusError({
-              forId: documentId,
-              status: error.status,
-              message: error.detail,
-            })
-          } else {
-            setStatusError({
-              forId: documentId,
-              status: 0,
-              message: 'Could not retrieve background processing status.',
-            })
-          }
-        })
-        .finally(() => {
-          if (statusRequestIdRef.current === requestId) {
-            setIsStatusRefreshing(false)
-          }
-        })
-
-      return () => {
-        controller.abort()
-      }
-    },
-    [],
-  )
-
-  const fetchPages = useCallback(
-    (token: string, documentId: number, offset: number): (() => void) => {
-      pagesAbortRef.current?.abort()
-      const controller = new AbortController()
-      pagesAbortRef.current = controller
-      const requestId = pagesRequestIdRef.current + 1
-      pagesRequestIdRef.current = requestId
-
-      getExtractedPages(token, documentId, {
-        limit: PAGE_LIMIT,
-        offset,
-        signal: controller.signal,
-      })
-        .then((result) => {
-          if (pagesRequestIdRef.current !== requestId) {
-            return
-          }
-          setLoadedPages({ forId: documentId, offset, data: result })
-          setPagesError(null)
-        })
-        .catch((error: unknown) => {
-          if (
-            controller.signal.aborted ||
-            pagesRequestIdRef.current !== requestId
-          ) {
-            return
-          }
-          setPagesError({
-            forId: documentId,
-            message:
-              error instanceof ApiError
-                ? error.detail
-                : 'Could not retrieve extracted pages right now.',
-          })
-        })
-        .finally(() => {
-          if (pagesRequestIdRef.current === requestId) {
-            setIsPagesLoading(false)
-          }
-        })
-
-      return () => {
-        controller.abort()
-      }
-    },
-    [],
-  )
-
-  // Fetch document metadata & initial processing status on document ID change
-  useEffect(() => {
-    if (!accessToken || parsedId === null) {
-      return
-    }
-    const cancelDoc = fetchDocumentDetail(accessToken, parsedId)
-    const cancelStatus = fetchStatus(accessToken, parsedId)
-    return () => {
-      cancelDoc()
-      cancelStatus()
-    }
-  }, [accessToken, parsedId, fetchDocumentDetail, fetchStatus])
-
-  const activeDocument =
-    parsedId !== null && loadedDoc?.forId === parsedId
-      ? loadedDoc.document
-      : null
-  const activeDocError =
-    parsedId !== null && docError?.forId === parsedId ? docError : null
-  const isInitialDocLoading =
-    parsedId !== null && activeDocument === null && activeDocError === null
-
-  const activeStatus =
-    parsedId !== null && loadedStatus?.forId === parsedId
-      ? loadedStatus.data
-      : null
-  const activeStatusError =
-    parsedId !== null && statusError?.forId === parsedId ? statusError : null
-  const isInitialStatusLoading =
-    parsedId !== null && activeStatus === null && activeStatusError === null
-
-  const activePages =
-    parsedId !== null && loadedPages?.forId === parsedId
-      ? loadedPages.data
-      : null
-  const activePagesError =
-    parsedId !== null && pagesError?.forId === parsedId
-      ? pagesError.message
-      : null
-
-  const isStatusActive =
-    activeStatus?.status === 'pending' || activeStatus?.status === 'running'
-  const shouldPoll =
-    Boolean(accessToken) &&
-    parsedId !== null &&
-    isStatusActive &&
-    activeStatusError === null &&
-    activeDocError?.status !== 404
-
-  // Controlled polling while job is pending or running (stops on terminal state, error, or unmount)
-  useEffect(() => {
-    if (!shouldPoll || !accessToken || parsedId === null) {
-      return
-    }
-    let cancelPendingFetch: (() => void) | undefined
-    const timerId = window.setTimeout(() => {
-      cancelPendingFetch = fetchStatus(accessToken, parsedId)
-    }, POLL_INTERVAL_MS)
-
-    return () => {
-      window.clearTimeout(timerId)
-      cancelPendingFetch?.()
-    }
-  }, [shouldPoll, accessToken, parsedId, activeStatus, fetchStatus])
-
-  // Fetch extracted pages once job is in a non-active state (or if status check failed while doc exists)
-  const canLoadPages =
-    Boolean(accessToken) &&
-    parsedId !== null &&
-    activeDocError?.status !== 404 &&
-    !isStatusActive &&
-    (activeStatus !== null || activeStatusError !== null)
-
-  useEffect(() => {
-    if (!canLoadPages || !accessToken || parsedId === null) {
-      return
-    }
-    return fetchPages(accessToken, parsedId, currentPageOffset)
-  }, [canLoadPages, accessToken, parsedId, currentPageOffset, fetchPages])
-
-  function handleRefreshDocument() {
-    if (!accessToken || parsedId === null || isInitialDocLoading || isDocRefreshing) {
-      return
-    }
-    setDocError(null)
-    setIsDocRefreshing(true)
-    fetchDocumentDetail(accessToken, parsedId)
-  }
-
-  function handleRefreshStatus() {
-    if (!accessToken || parsedId === null || isStatusRefreshing) {
-      return
-    }
-    setStatusError(null)
-    setIsStatusRefreshing(true)
-    fetchStatus(accessToken, parsedId)
-    if (!isStatusActive) {
-      setPagesError(null)
-      setIsPagesLoading(true)
-      fetchPages(accessToken, parsedId, currentPageOffset)
-    }
-  }
-
-  function handleRetryPages() {
-    if (!accessToken || parsedId === null || isStatusActive) {
-      return
-    }
-    setPagesError(null)
-    setIsPagesLoading(true)
-    fetchPages(accessToken, parsedId, currentPageOffset)
-  }
-
-  function handlePageChange(nextOffset: number) {
-    if (parsedId === null) {
-      return
-    }
-    setPagesError(null)
-    setIsPagesLoading(true)
-    setPageOffsetState({ forId: parsedId, offset: nextOffset })
-  }
-
-  if (parsedId === null) {
-    return (
-      <div className="space-y-6">
-        <Link
-          to="/library"
-          className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 transition hover:text-indigo-600"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          <span>Back to Library</span>
-        </Link>
-
-        <div
-          role="alert"
-          className="rounded-xl border border-red-200 bg-white p-8 text-center shadow-xs"
-        >
-          <FileWarning className="mx-auto h-9 w-9 text-red-500" />
-          <h1 className="mt-3 text-lg font-semibold text-slate-900">
-            Invalid Document ID
-          </h1>
-          <p className="mt-1 text-sm text-slate-600">
-            The requested document identifier is not a valid positive numeric ID.
-          </p>
-          <div className="mt-5">
-            <Link
-              to="/library"
-              className="inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700"
-            >
-              Return to Document Library
-            </Link>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  if (isInitialDocLoading) {
-    return (
-      <div className="space-y-6" aria-label="Loading document details">
-        <div className="h-5 w-32 animate-pulse rounded bg-slate-200" />
-        <div className="h-24 animate-pulse rounded-xl border border-slate-200 bg-white p-6" />
-        <div className="grid gap-6 lg:grid-cols-3">
-          <div className="h-72 animate-pulse rounded-xl border border-slate-200 bg-white lg:col-span-2" />
-          <div className="h-72 animate-pulse rounded-xl border border-slate-200 bg-white" />
-        </div>
-      </div>
-    )
-  }
-
-  if (activeDocError && !activeDocument) {
-    const isNotFound = activeDocError.status === 404
-    return (
-      <div className="space-y-6">
-        <Link
-          to="/library"
-          className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 transition hover:text-indigo-600"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          <span>Back to Library</span>
-        </Link>
-
-        <div
-          role="alert"
-          className="rounded-xl border border-slate-200 bg-white p-8 text-center shadow-xs"
-        >
-          <AlertCircle
-            className={`mx-auto h-9 w-9 ${isNotFound ? 'text-amber-500' : 'text-red-500'}`}
-          />
-          <h1 className="mt-3 text-lg font-semibold text-slate-900">
-            {isNotFound ? 'Document not found' : 'Unable to load document'}
-          </h1>
-          <p className="mt-1 text-sm text-slate-600">
-            {activeDocError.message}
-          </p>
-          <div className="mt-6 flex flex-wrap justify-center gap-3">
-            <Link
-              to="/library"
-              className="inline-flex items-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 shadow-xs transition hover:bg-slate-50"
-            >
-              Back to Library
-            </Link>
-            {!isNotFound && (
-              <button
-                type="button"
-                onClick={handleRefreshDocument}
-                className="inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700"
-              >
-                Retry
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  if (!activeDocument) {
-    return null
-  }
-
-  const waitingForInitialPages =
-    canLoadPages && activePages === null && activePagesError === null
-
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Link
-          to="/library"
-          className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 transition hover:text-indigo-600"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          <span>Back to Library</span>
-        </Link>
-
-        <button
-          type="button"
-          onClick={handleRefreshDocument}
-          disabled={isDocRefreshing}
-          className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-xs transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <RefreshCw
-            className={`h-4 w-4 ${isDocRefreshing ? 'animate-spin' : ''}`}
-          />
-          <span>{isDocRefreshing ? 'Refreshing...' : 'Refresh'}</span>
-        </button>
-      </div>
-
-      {activeDocError && (
-        <div
-          role="alert"
-          className="flex flex-col gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 sm:flex-row sm:items-center sm:justify-between"
-        >
-          <div className="flex items-start gap-2">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
-            <span>{activeDocError.message}</span>
-          </div>
-          <button
-            type="button"
-            onClick={handleRefreshDocument}
-            disabled={isDocRefreshing}
-            className="inline-flex shrink-0 items-center rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100"
-          >
-            Retry
+  return <div className="workspace">
+    <Link className="justify-self-start text-sm font-semibold" to={repository ? `/?repository=${repository}` : '/'}>← Document library</Link>
+    <Problem retry={resource.reload}>{resource.error}</Problem>
+    {resource.loading && <Loading>Loading document…</Loading>}
+    {document && <>
+      <PageHeading title={document.filename}
+        description={`${document.file_type.toUpperCase()} · Version ${document.version} · ${formatFileSize(document.file_size)}`}
+        actions={<>
+          <button className="ws-button" type="button" disabled={document.meta_data.quarantined}
+            onClick={() => setPreview((value) => !value)}><Eye size={16} />{preview ? 'Hide preview' : 'Preview original'}</button>
+          <button className="ws-button ws-primary" type="button" disabled={action.busy || document.meta_data.quarantined}
+            onClick={() => void action.run(async () => downloadFile(await fetchOriginal(auth, id), document.filename))}>
+            <Download size={16} /> Download original
           </button>
-        </div>
-      )}
-
-      <header className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700">
-                Document No. #{activeDocument.owner_document_number}
-              </span>
-              <DocumentTypeBadge fileType={activeDocument.file_type} />
-              <DocumentStatusBadge status={activeDocument.status} />
+        </>} />
+      <Problem>{action.error}</Problem>
+      {preview && <OriginalPreview auth={auth} document={document} page={page} />}
+      <div className="workspace-split workspace-split-wide">
+        <aside className="workspace-panel workspace-stack" aria-label="Document information">
+          <div className="workspace-actions justify-between"><h2>Document information</h2><DocumentStatusBadge document={document} /></div>
+          <dl className="text-sm">
+            <div className="ws-row"><dt>Uploaded</dt><dd>{formatDateTime(document.created_at)}</dd></div>
+            <div className="ws-row"><dt>Updated</dt><dd>{formatDateTime(document.updated_at)}</dd></div>
+            <div className="ws-row"><dt>Processing attempts</dt><dd>{document.attempts}</dd></div>
+            {typeof document.meta_data.page_count === 'number' && <div className="ws-row"><dt>Pages</dt><dd>{document.meta_data.page_count}</dd></div>}
+            {typeof document.meta_data.word_count === 'number' && <div className="ws-row"><dt>Words</dt><dd>{document.meta_data.word_count}</dd></div>}
+            {typeof document.meta_data.chunk_count === 'number' && <div className="ws-row"><dt>Chunks</dt><dd>{document.meta_data.chunk_count}</dd></div>}
+          </dl>
+          {busyDocument && <div className="text-sm" role="status">
+            <p>{paused ? 'Paused, waiting to resume' : progress?.stage === 'embedding' ? 'Embedding passages' : progress?.stage === 'extracting' ? 'Extracting text' : 'Waiting for indexing'}</p>
+            {progress?.stage === 'extracting' && typeof progress.pages_done === 'number' && <p>{progress.pages_done} segments processed</p>}
+            {typeof progress?.total === 'number' && progress.total > 0 && progress.stage !== 'completed' &&
+              <progress className="w-full" aria-label="Passages embedded" value={progress.embedded ?? 0} max={progress.total} />}
+            {paused && progress?.resume_at && <p>Resumes {formatDateTime(progress.resume_at)}</p>}
+          </div>}
+          {document.error_message && (busyDocument
+            ? <p className="workspace-muted text-sm">{document.error_message}</p>
+            : <Problem>{document.error_message}</Problem>)}
+          <details className="ws-details">
+            <summary>Technical metadata</summary>
+            <div className="workspace-muted mt-2 break-all text-xs">{document.id}</div>
+            <pre className="ws-copy mt-2 max-h-72 overflow-y-auto text-xs">{JSON.stringify(document.meta_data, null, 2)}</pre>
+          </details>
+          <details className="ws-details">
+            <summary>Manage document</summary>
+            <div className="workspace-stack mt-3">
+              <form className="workspace-stack" onSubmit={(event) => {
+                event.preventDefault()
+                const filename = String(new FormData(event.currentTarget).get('filename')).trim()
+                if (filename) void action.run(async () => {
+                  resource.replace(await renameDocument(auth, id, filename))
+                  resource.reload()
+                })
+              }}>
+                <label className="ws-field">Filename<input defaultValue={document.filename} name="filename" required maxLength={255} /></label>
+                <button className="ws-button" disabled={action.busy}>Rename document</button>
+              </form>
+              <form className="workspace-stack" onSubmit={(event) => {
+                event.preventDefault()
+                const options = readChunkSettings(event.currentTarget)
+                void action.run(async () => {
+                  resource.replace(await reindexDocument(auth, id, options))
+                  resource.reload()
+                })
+              }}>
+                <fieldset disabled={action.busy || !canReindexDocument(document)} className="workspace-stack">
+                  <ChunkSettings defaults={document.meta_data} />
+                  <button className="ws-button">Reindex document</button>
+                </fieldset>
+              </form>
+              <button className="ws-button ws-danger" disabled={action.busy} onClick={() => {
+                if (window.confirm(`Delete “${document.filename}” and its extracted passages?`)) {
+                  void action.run(async () => {
+                    await deleteDocument(auth, id)
+                    navigate(`/?repository=${repository}`, { replace: true })
+                  })
+                }
+              }}>Delete document</button>
             </div>
-
-            <h1 className="mt-2.5 break-words text-2xl font-semibold tracking-tight text-slate-900">
-              {activeDocument.name}
-            </h1>
-
-            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
-              <span>{formatFileSize(activeDocument.file_size)}</span>
-              <span>Imported {formatDateTime(activeDocument.imported_at)}</span>
-              {activeDocument.page_count !== null && (
-                <span>
-                  {activeDocument.page_count}{' '}
-                  {activeDocument.page_count === 1 ? 'page' : 'pages'}
-                </span>
-              )}
-              {activeDocument.collection_name && (
-                <span>Collection: {activeDocument.collection_name}</span>
-              )}
-            </div>
-          </div>
-        </div>
-      </header>
-
-      <div className="grid gap-6 lg:grid-cols-3">
-        <div className="space-y-6 lg:col-span-2">
-          <DocumentPreview document={activeDocument} />
-
-          <ProcessingStatusPanel
-            processing={activeStatus}
-            isLoading={isInitialStatusLoading}
-            isRefreshing={isStatusRefreshing}
-            isPolling={shouldPoll}
-            errorMessage={activeStatusError?.message ?? null}
-            onRefresh={handleRefreshStatus}
-          />
-
-          <ExtractedPages
-            pagesData={activePages}
-            processingStatus={activeStatus?.status ?? null}
-            isLoading={isPagesLoading || waitingForInitialPages}
-            errorMessage={activePagesError}
-            limit={PAGE_LIMIT}
-            offset={currentPageOffset}
-            onPageChange={handlePageChange}
-            onRetry={handleRetryPages}
-          />
-        </div>
-
-        <div>
-          <DocumentMetadata document={activeDocument} />
-        </div>
+          </details>
+        </aside>
+        <section className="workspace-panel workspace-stack" aria-label="Extracted content">
+          <h2>Extracted passages</h2>
+          {document.status === 'completed' || (around && !document.meta_data.quarantined)
+            ? <Passages auth={auth} document={document} around={around} start={start}
+                onBrowse={(index) => setParams(index === 0 ? {} : { start: String(index) })} />
+            : <Empty>{busyDocument ? 'Extracted passages will appear when indexing finishes.' : 'No indexed passages are available.'}</Empty>}
+        </section>
       </div>
+    </>}
+  </div>
+}
+
+function Passages({ auth, document, around, start, onBrowse }: {
+  auth: Authorization; document: DocumentRecord; around?: string; start: number; onBrowse: (index: number) => void
+}) {
+  const chunks = useResource(`${document.id}:${document.updated_at}:${around ?? start}`, (signal) =>
+    getChunks(auth, document.id, around ? { around } : { start }, signal))
+  const first = chunks.data?.[0]?.chunk_index
+  const last = chunks.data?.at(-1)?.chunk_index
+  const total = document.meta_data.chunk_count
+  const hasNext = last !== undefined && (typeof total === 'number' ? last + 1 < total
+    : around ? (chunks.data?.find((chunk) => chunk.id === around)?.chunk_index ?? last) + 5 === last
+      : chunks.data?.length === passageWindow)
+
+  useEffect(() => {
+    if (around && chunks.data?.some((chunk) => chunk.id === around)) {
+      window.document.getElementById(`chunk-${around}`)?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [around, chunks.data])
+
+  return <>
+    <Problem retry={chunks.reload}>{chunks.error}</Problem>
+    {chunks.loading && <Loading>Loading passages…</Loading>}
+    {chunks.data?.length === 0 && <Empty>No passages were found in this range.</Empty>}
+    {chunks.data?.map((chunk) => <article key={chunk.id} id={`chunk-${chunk.id}`}
+      className={`workspace-panel ${around === chunk.id ? 'ws-selected' : 'workspace-tint'}`}>
+      <h3 className="mb-1">{around === chunk.id && 'Cited passage · '}Passage {chunk.chunk_index + 1}{chunk.page_number !== null && ` · Page ${chunk.page_number}`}</h3>
+      <p className="ws-copy text-sm">{chunk.content}</p>
+    </article>)}
+    <div className="workspace-actions">
+      {Boolean(around || start) && <button className="ws-button" type="button" onClick={() => onBrowse(0)}>From beginning</button>}
+      {(first ?? 0) > 0 && <button className="ws-button" type="button" onClick={() => onBrowse(Math.max(0, first! - passageWindow))}>Previous passages</button>}
+      {hasNext && <button className="ws-button" type="button" onClick={() => onBrowse(last! + 1)}>Next passages</button>}
     </div>
-  )
+  </>
+}
+
+function OriginalPreview({ auth, document, page }: { auth: Authorization; document: DocumentRecord; page: number }) {
+  const { id, file_type: type, filename } = document
+  const text = textTypes.has(type)
+  const visual = type === 'pdf' || imageTypes.has(type)
+  const file = useResource(text || visual ? id : null, async (signal) => {
+    const blob = await fetchOriginal(auth, id, signal)
+    return { blob, text: text ? await blob.slice(0, 100_000).text() : undefined }
+  })
+  return <section className="workspace-panel workspace-stack">
+    <h2>Original preview</h2>
+    <Problem retry={file.reload}>{file.error}</Problem>
+    {file.loading && <Loading>Loading original…</Loading>}
+    {!text && !visual && <p className="workspace-muted text-sm">Download the original to open this format in a compatible app, or read the extracted passages below.</p>}
+    {file.data?.text !== undefined && <>
+      {file.data.blob.size > 100_000 && <p className="workspace-muted text-sm">Showing the first 100 KB. Download the original for the full file.</p>}
+      <pre className="ws-copy max-h-100 overflow-auto text-sm">{file.data.text}</pre>
+    </>}
+    {visual && file.data && <OriginalMedia blob={file.data.blob} type={type} filename={filename} page={page} />}
+  </section>
+}
+
+function OriginalMedia({ blob, type, filename, page }: { blob: Blob; type: string; filename: string; page: number }) {
+  const frame = useRef<HTMLIFrameElement>(null)
+  const image = useRef<HTMLImageElement>(null)
+  const [imageUnavailable, setImageUnavailable] = useState(false)
+  useEffect(() => {
+    const element = frame.current ?? image.current
+    if (!element) return
+    const url = URL.createObjectURL(blob)
+    element.src = url + (type === 'pdf' && page > 0 ? `#page=${page}` : '')
+    return () => URL.revokeObjectURL(url)
+  }, [blob, type, page])
+
+  if (type === 'pdf') {
+    return <iframe ref={frame} className="h-[65vh] w-full" title={`Preview of ${filename}`} />
+  }
+  return <>
+    <img ref={image} className="mx-auto max-h-[65vh] max-w-full object-contain" alt={`Preview of ${filename}`}
+      hidden={imageUnavailable} onError={() => setImageUnavailable(true)} />
+    {imageUnavailable && <p className="workspace-muted text-sm">This browser cannot preview this image. Use Download original.</p>}
+  </>
 }

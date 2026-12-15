@@ -1,39 +1,30 @@
-import type {
-  LoginRequest,
-  LoginResponse,
-  RegisterRequest,
-  UserResponse,
-} from '../types/auth'
-import { apiRequest } from './client'
+import type { LoginResponse, UserResponse } from '../types/auth'
+import { apiRequest, type Authorization } from './client'
 
-export function register(payload: RegisterRequest): Promise<UserResponse> {
-  return apiRequest<UserResponse>('/auth/register', {
-    method: 'POST',
-    body: payload,
+export function register(username: string, password: string, confirmPassword: string) {
+  return apiRequest<UserResponse>('/auth/signup', {
+    method: 'POST', body: { username, password, confirm_password: confirmPassword },
   })
 }
 
-export function login(payload: LoginRequest): Promise<LoginResponse> {
+export function login(username: string, password: string) {
   return apiRequest<LoginResponse>('/auth/login', {
-    method: 'POST',
-    body: payload,
+    method: 'POST', form: new URLSearchParams({ username, password }),
   })
 }
 
-export function logout(token: string): Promise<void> {
+export function refresh(refreshToken: string) {
+  return apiRequest<LoginResponse>('/auth/refresh', {
+    method: 'POST', body: { refresh_token: refreshToken },
+  })
+}
+
+export function logout(session: LoginResponse, signal: AbortSignal) {
   return apiRequest<void>('/auth/logout', {
-    method: 'POST',
-    token,
-    skipUnauthorizedHandler: true,
+    method: 'POST', token: session.access_token, body: { refresh_token: session.refresh_token }, signal,
   })
 }
 
-export function getCurrentUser(
-  token: string,
-  options: { skipUnauthorizedHandler?: boolean } = {},
-): Promise<UserResponse> {
-  return apiRequest<UserResponse>('/auth/me', {
-    token,
-    skipUnauthorizedHandler: options.skipUnauthorizedHandler,
-  })
+export function getCurrentUser(auth: Authorization, signal?: AbortSignal) {
+  return apiRequest<UserResponse>('/users/me', { auth, signal })
 }

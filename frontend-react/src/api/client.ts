@@ -1,159 +1,91 @@
-const DEFAULT_API_BASE_URL = '/api'
+export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '/api/v1').replace(/\/+$/, '')
 
-export const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL ?? DEFAULT_API_BASE_URL
-).replace(/\/+$/, '')
-
-type UnauthorizedHandler = () => void
-
-let unauthorizedHandler: UnauthorizedHandler | null = null
-
-export function setUnauthorizedHandler(
-  handler: UnauthorizedHandler | null,
-): void {
-  unauthorizedHandler = handler
+export interface Authorization {
+  token: () => string | null
+  recover: (rejected: string) => Promise<string | null>
 }
 
 export class ApiError extends Error {
   readonly status: number
   readonly detail: string
-  readonly code?: string
-  readonly retryAfter?: number
 
-  constructor(status: number, detail: string, code?: string, retryAfter?: number) {
+  constructor(status: number, detail: string) {
     super(detail)
     this.name = 'ApiError'
     this.status = status
     this.detail = detail
-    this.code = code
-    this.retryAfter = retryAfter
   }
+}
+
+export function errorMessage(error: unknown) {
+  return error instanceof ApiError ? error.detail : 'The request could not be completed. Please try again.'
 }
 
 export interface ApiRequestOptions {
-  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
-  token?: string | null
+  method?: 'POST' | 'PATCH' | 'DELETE'
+  auth?: Authorization
+  token?: string
   body?: unknown
-  formData?: FormData
+  form?: FormData | URLSearchParams
   signal?: AbortSignal
-  skipUnauthorizedHandler?: boolean
-  idempotencyKey?: string
 }
 
-interface ValidationErrorItem {
-  msg?: unknown
+export function query(parameters: Record<string, string | number | boolean | null | undefined>) {
+  const entries = Object.entries(parameters).filter((entry) => entry[1] != null && entry[1] !== '')
+  return entries.length ? '?' + new URLSearchParams(entries.map(([key, value]) => [key, String(value)])) : ''
 }
 
-function extractErrorDetail(payload: unknown): string | null {
-  if (!payload || typeof payload !== 'object') {
-    return null
-  }
-  const detail = (payload as { detail?: unknown }).detail
-  if (typeof detail === 'string' && detail.trim()) {
-    return detail
-  }
-  if (Array.isArray(detail) && detail.length > 0) {
-    const messages = detail
-      .map((item) => {
-        if (!item || typeof item !== 'object') {
-          return null
-        }
-        const rawMessage = (item as ValidationErrorItem).msg
-        if (typeof rawMessage !== 'string' || !rawMessage.trim()) {
-          return null
-        }
-        return rawMessage.replace(/^Value error,\s*/i, '').trim()
-      })
-      .filter((message): message is string => Boolean(message))
-
-    if (messages.length > 0) {
-      return messages.join(' ')
-    }
-  }
-  return null
-}
-
-export async function apiRequest<T>(
-  path: string,
-  options: ApiRequestOptions = {},
-): Promise<T> {
-  const {
-    method = 'GET',
-    token,
-    body,
-    formData,
-    signal,
-    skipUnauthorizedHandler = false,
-    idempotencyKey,
-  } = options
-  const headers = new Headers()
-  if (idempotencyKey) {
-    headers.set('Idempotency-Key', idempotencyKey)
-  }
-
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`)
-  }
-
-  let requestBody: BodyInit | undefined
-  if (formData) {
-    requestBody = formData
-  } else if (body !== undefined) {
-    headers.set('Content-Type', 'application/json')
-    requestBody = JSON.stringify(body)
-  }
-
-  let response: Response
-  try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
-      method,
-      headers,
-      body: requestBody,
-      signal,
-    })
-  } catch {
-    throw new ApiError(
-      0,
-      'Could not reach the document API. Check that the backend server is running.',
-    )
-  }
-
-  if (!response.ok) {
-    let detail = 'The document API request failed.'
-    let code: string | undefined
+export async function fetchApiResponse(path: string, options: ApiRequestOptions = {}): Promise<Response> {
+  const { auth, method = 'GET', body, form, signal } = options
+  async function send(token: string | null | undefined) {
+    signal?.throwIfAborted()
+    const headers = new Headers()
+    if (token) headers.set('Authorization', `Bearer ${token}`)
+    if (body !== undefined) headers.set('Content-Type', 'application/json')
     try {
-      const payload: unknown = await response.json()
-      const parsedDetail = extractErrorDetail(payload)
-      if (parsedDetail) {
-        detail = parsedDetail
-      } else if (payload && typeof payload === 'object' && 'detail' in payload) {
-        const problem = payload.detail
-        if (problem && typeof problem === 'object' && 'message' in problem
-          && typeof problem.message === 'string') {
-          detail = problem.message
-          if ('code' in problem && typeof problem.code === 'string') code = problem.code
-        }
-      }
-    } catch {
-      // Non-JSON error response; retain fallback message.
+      return await fetch(API_BASE_URL + path, { method, headers, body: form ?? JSON.stringify(body), signal })
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw new ApiError(0, 'Could not reach the document API. Check that the backend is running.')
     }
-
-    if (
-      response.status === 401 &&
-      Boolean(token) &&
-      !skipUnauthorizedHandler &&
-      unauthorizedHandler
-    ) {
-      unauthorizedHandler()
-    }
-
-    const retryHeader = Number(response.headers.get('Retry-After'))
-    throw new ApiError(response.status, detail, code, retryHeader > 0 ? retryHeader : undefined)
   }
 
-  if (response.status === 204) {
-    return undefined as T
+  const token = auth?.token() ?? options.token
+  let response = await send(token)
+  if (response.status === 401 && auth && token && !signal?.aborted) {
+    const renewed = await auth.recover(token)
+    if (renewed) response = await send(renewed)
   }
+  if (response.ok) return response
 
-  return (await response.json()) as T
+  const payload = await response.json().catch(() => null)
+  const detail = payload?.detail
+  const message = typeof detail === 'string' ? detail
+    : Array.isArray(detail) ? detail.map((item) => item?.msg).filter(Boolean).join(' ')
+      : typeof detail?.message === 'string' ? detail.message : ''
+  throw new ApiError(response.status, message || `The document API returned HTTP ${response.status}.`)
+}
+
+export async function apiRequest<T>(path: string, options?: ApiRequestOptions): Promise<T> {
+  const response = await fetchApiResponse(path, options)
+  if (response.status === 204) return undefined as T
+  try {
+    return await response.json() as T
+  } catch (error) {
+    if (options?.signal?.aborted) throw error
+    throw new ApiError(502, 'The API returned an invalid response. Check the API base URL and proxy configuration.')
+  }
+}
+
+export async function fetchDownload(path: string, auth: Authorization, signal?: AbortSignal) {
+  return (await fetchApiResponse(path, { auth, signal })).blob()
+}
+
+export function downloadFile(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
 }

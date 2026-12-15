@@ -1,242 +1,129 @@
-# Document Library
+# Document Agent
 
-A PostgreSQL-backed document library with a React web app, FastAPI service, and
-local command-line and Streamlit interfaces. Users can upload and organize
-documents, extract text page by page, inspect processing results, and ask
-questions grounded in their files. Document Intelligence can research across
-an account's library and return answers with citations to exact document
-versions and pages.
+Document Agent is a self-hostable document library and question-answering workspace. Upload files into repositories, let the backend extract and index their contents, then search or chat over that material with citations back to the source pages.
+
 
 ## What it does
 
-- Supports PDF, TXT, Markdown, and CSV imports. Files are copied into managed
-  local storage; catalogue records, versions, ownership, and processing state
-  are stored in PostgreSQL.
-- Provides account registration and login, bearer-token sessions, and
-  owner-scoped document access.
-- Extracts selectable PDF text directly and uses PDF rendering and Tesseract
-  OCR for scanned or ambiguous pages. Extraction runs in a separate worker,
-  with persisted status, page results, leases, and retries.
-- Builds structured document profiles in a separate intelligence worker and
-  supports research across documents, collections, versions, and extracted
-  pages. Research results are validated and cite their source pages.
-- Offers keyword search and Gemini-powered grounded answers, with source passages
-  returned alongside answers.
-- Detects duplicate content per account and keeps historical document
-  versions.
+- **Manage a document library.** Create and rename repositories, upload files, review indexing status, inspect extracted passages, preview or download originals, rename or delete files, and reindex with different chunk settings.
+- **Read common office and text formats.** The upload pipeline accepts PDF, DOCX, XLSX,ML, TXT, Markdown, CSV, ZIP. ZIP extraction is bounded by configurable entry, size, compression-ratio, and nesting limits.
+- **Search and explore evidence.** Search uses vector similarity and optional PostgreSQL full-text search, with optional reranking. The embedding map projects indexed passages into a navigable 3D view.
+- **Ask questions with source citations.** RAG mode retrieves evidence and answers from it. Agent mode can perform several repository-scoped searches and read document sections. Conversations are saved, support streaming, and include confidence notes, feedback, and Markdown export.
+- **Share read-only views.** Authenticated users can create expiring or revocable public links to an answer, conversation, or repository summary. Public views do not expose original file downloads.
+- **Operate the service.** The API includes health and readiness checks, request IDs, security headers, rate limits, audit events, and configurable storage and AI providers.
 
-## Project layout
+The React client talks to the FastAPI application in this repository. The installation has one username/password account; that account owns an organization, and repositories and documents are isolated within that organization. This is a personal workspace model rather than a multi-user team product.
+
+## Request and ingestion flow
 
 ```text
-.
-├── document_agent/
-│   ├── api/                 FastAPI app, API clients, research routes/contracts
-│   ├── auth/                Account and session services
-│   ├── db/                  SQLAlchemy models, PostgreSQL repositories, commands
-│   ├── documents/           Import, readers, catalogue, previews, file storage
-│   ├── ocr/                 OCR configuration, preprocessing, recognition
-│   └── processing/          Extraction, workers, retrieval, profiles, research
-├── frontend-react/          React and TypeScript web application
-├── frontend/                Streamlit interface
-├── alembic/versions/        PostgreSQL schema migrations
-├── tests/                   Application and integration tests
-├── scripts/                 OCR and PDF-classification benchmark runners
-├── benchmarks/              Benchmark fixtures and results
-├── docs/                    Operational commands and OCR notes
-├── python_fundamental/      Python and database learning examples
-├── incoming/                Local files imported by the CLI (Git-ignored)
-├── data/documents/          Managed copies of imported files (Git-ignored)
-├── main.py                  CLI launcher
-├── pyproject.toml           Python dependencies and project configuration
-└── frontend-react/package.json  Frontend dependencies and scripts
+Browser → FastAPI → validate and store upload → queue ingestion
+                                      ↓
+         extract text / OCR → page-aware chunks → embeddings in PostgreSQL + pgvector
+                                      ↓
+Browser question → retrieve evidence → RAG answer or Agent tools → citations and saved chat
 ```
 
-The React app contains the dashboard, library, upload, document detail, and
-Document Intelligence pages. FastAPI is the shared backend for the React and
-Streamlit clients. The CLI is a trusted local operator interface that imports,
-lists, and inspects documents.
+Uploads are size- and format-checked before they are stored. Ingestion can run through Celery and Redis or inline in the API process. The extraction pipeline handles text-bearing documents and can OCR scanned PDFs and images through the configured OCR provider. Chunk embeddings are stored with their model name, and retrieval only uses embeddings produced by the currently configured model.
 
-## Requirements
+For RAG chats, the service can rewrite follow-up questions using recent conversation history, retrieve chunks within the selected repository and optional document scope, and ask the configured LLM to answer from those chunks. Agent mode uses repository-scoped search, document-listing, and passage-reading tools. Both modes save messages and citations in the database. Streaming uses Server-Sent Events.
 
-- Python 3.13 and [uv](https://docs.astral.sh/uv/)
-- Node.js and npm for the React app
-- PostgreSQL (the project is configured and documented for PostgreSQL 18)
-- Tesseract OCR for scanned-page extraction
-- A Gemini API key for generated answers and document intelligence
+## Project map
 
-## Setup
-
-Install dependencies and create a local environment file:
-
-```bash
-uv sync --locked
-npm --prefix frontend-react ci
-cp .env.example .env
+```text
+backend/
+  app/main.py                  FastAPI setup, middleware, lifespan, and route registration
+  app/api/v1/                  Authentication, users, repositories, documents, search, chat, sharing
+  app/core/                    Settings, auth/security, rate limiting, health, logging, middleware
+  app/db/                      Async database setup and Alembic migrations
+  app/models.py, schemas.py    SQLAlchemy data model and Pydantic API contracts
+  app/services/                Extraction, OCR, chunking, embeddings, retrieval, LLM, storage, exports
+  app/tasks/ingestion.py       Durable document processing and recovery
+  app/eval/                    Retrieval and answer evaluation harness
+  tests/                       API, database, security, ingestion, and service tests
+frontend-react/
+  src/App.tsx                   Browser routes and protected workspace shell
+  src/pages/                    Login, repository, upload, search, chat, share, status, document views
+  src/api/                      Typed API clients and streaming response handling
+  src/components/               Shared workspace, document, answer, and sharing UI
+  tests/                        Browser integration journey
 ```
-
-Edit `.env` with your PostgreSQL connection values. Keep the separate
-development and test databases configured as `POSTGRES_DEV_DATABASE` and
-`POSTGRES_TEST_DATABASE`. Set `GEMINI_API_KEY` and, if needed, `GEMINI_MODEL` for
-model-backed features. `.env.example` contains placeholders; keep real
-credentials in the ignored `.env` file.
-
-Install and start PostgreSQL using your platform's package manager. Create the
-application role and the configured development and test databases. For a
-local PostgreSQL server, connect as an administrator and run:
-
-```sql
-CREATE ROLE document_app LOGIN;
-\password document_app
-CREATE DATABASE document_library_dev OWNER document_app;
-CREATE DATABASE document_library_test OWNER document_app;
-```
-
-Set the role password in `.env` and configure the database names if you used
-different names. Then check the connection and apply the current schema:
-
-```bash
-DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.db.db_commands check
-DOCUMENT_LIBRARY_ENV=development uv run alembic upgrade head
-```
-
-Install Tesseract separately. On macOS with Homebrew:
-
-```bash
-brew install tesseract
-tesseract --version
-```
-
-For detailed PostgreSQL setup, Gemini quota coordination, worker operation,
-research limits, and OCR guidance, see [Development commands](docs/commands.md)
-and [OCR notes](docs/ocr.md).
 
 ## Run locally
 
-Run each service in a separate terminal from the repository root. Start the
-API, both background workers, and the React development server:
+### Requirements
+
+- Python 3.11 or newer and [uv](https://docs.astral.sh/uv/getting-started/installation/)
+- Node.js and npm
+- PostgreSQL with the `pgvector` extension
+- Redis when using Celery ingestion
+- Tesseract when using the default Tesseract OCR provider
+
+### Configure and start the backend
+
+Create a local settings file and edit the database and provider values as needed:
 
 ```bash
-DOCUMENT_LIBRARY_ENV=development uv run uvicorn document_agent.api:app --host 127.0.0.1 --port 8000 --workers 1
-DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.processing.worker
-DOCUMENT_LIBRARY_ENV=development uv run python -m document_agent.processing.worker --mode intelligence
-npm --prefix frontend-react run dev
+cd backend
+cp .env.example .env
 ```
 
-Open the Vite URL printed in the terminal. The frontend proxies API requests
-to FastAPI on port 8000. The API documentation is available at
-`http://127.0.0.1:8000/docs` and `http://127.0.0.1:8000/redoc`.
-
-The extraction worker processes uploaded document pages. The intelligence
-worker builds or refreshes structured profiles for extracted versions. Use
-`--once`, `--max-jobs`, and `--help` to control worker runs. Research runs in
-the API process and does not require a separate research worker.
-
-Run the CLI or Streamlit interface when needed:
-
-```bash
-uv run python main.py
-PYTHONPATH="$PWD" uv run streamlit run frontend/app.py
-```
-
-The CLI imports files placed in `incoming/`:
-
-```bash
-uv run python main.py import meeting-notes.txt report.pdf
-uv run python main.py list
-uv run python main.py inspect 4
-```
-
-## Configuration
-
-The main settings are documented in `.env.example`:
-
-| Setting | Purpose |
-| --- | --- |
-| `DOCUMENT_LIBRARY_ENV` | Selects the development or test database configuration. |
-| `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | PostgreSQL connection settings. |
-| `POSTGRES_DEV_DATABASE`, `POSTGRES_TEST_DATABASE` | Separate application and test databases. |
-| `DOCUMENT_API_BASE_URL` | API URL for the Streamlit client. |
-| `DOCUMENT_SESSION_TTL_MINUTES` | Account session lifetime. |
-| `DOCUMENT_PROCESSING_MAX_ATTEMPTS` | Extraction worker retry limit shared by worker processes. |
-| `DOCUMENT_INTELLIGENCE_MAX_ATTEMPTS` | Intelligence worker retry limit shared by worker processes. |
-| `INTELLIGENT_OCR_ENABLED` | Enables the optional intelligent OCR integration; disabled by default. |
-| `GEMINI_API_KEY`, `GEMINI_MODEL` | Provider credentials and model for generated answers and intelligence. |
-| `GEMINI_SHARED_*`, `GEMINI_QUOTA_SCOPE` | Shared PostgreSQL-coordinated Gemini request and token allowances. Set an actual positive `ITPM`, `TPM`, or `TPD` allowance before model requests. |
-
-Only configured quota dimensions are enforced. Set request and output limits to
-the account's actual allowances when available; zero means that dimension is
-unknown to the local admission check. Oversized requests are rejected before
-provider dispatch, while temporary capacity shortages can be retried on the
-same research run. Query understanding allows 1,536 completion tokens, research
-extraction 2,048, document profiling 4,096, answer generation 1,024, and answer
-association review 1,536.
-Research request payloads are bounded to 8,192 serialized bytes per call, then
-source windows are shortened at safe UTF-8 boundaries when needed. Estimated
-tokens are checked separately against configured provider allowances, with a
-25% reserve margin plus 32 framing tokens. A request that cannot fit an empty
-configured quota window returns a permanent provider-budget error. Temporary
-exhaustion schedules a bounded retry in the current API
-process while preserving the research cursor and validated work. Completed
-research batches checkpoint their typed execution cursor, request, activity, and
-validated result state in PostgreSQL. A restart resumes from the latest completed
-checkpoint; work in the batch interrupted by the restart is retried from that
-checkpoint. Cancellation and the 30-minute run deadline bound that wait.
-
-For GPT-OSS token estimates, install dependencies and prepare the tokenizer
-vocabulary during setup, while network access is available:
+Apply the schema and start the API:
 
 ```bash
 uv sync --locked
-TIKTOKEN_CACHE_DIR="$HOME/.cache/data-gym" uv run python -c 'import tiktoken; print(tiktoken.get_encoding("o200k_harmony").name)'
+uv run --locked alembic upgrade head
+uv run --locked uvicorn app.main:app --reload --reload-include '.env' --port 8000 --no-access-log
 ```
 
-This prints `o200k_harmony` and caches its `o200k_base.tiktoken` vocabulary in
-`~/.cache/data-gym/`. Set `TIKTOKEN_CACHE_DIR=~/.cache/data-gym` in the
-application environment so requests find the same prepared resource. Requests
-only open that resource; they do not download it. If it is unavailable, admission
-falls back to the offline heuristic. Local Harmony estimates include the schema,
-a 25% reserve margin and 32 framing tokens, but do not reproduce Gemini's
-server-side serialization exactly.
-
-For remote API URLs, use HTTPS. HTTP is accepted only for localhost or a
-loopback IP during local development.
-
-## API overview
-
-All document routes require a valid bearer token. The principal routes are:
-
-| Route | Purpose |
-| --- | --- |
-| `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` | Account and session operations. |
-| `GET /documents`, `GET /documents/{id}` | List and inspect owned documents, versions, and preview. |
-| `POST /documents/upload` | Upload a file and queue extraction. |
-| `GET /documents/{id}/processing-status`, `GET /documents/{id}/pages` | Read extraction status and paginated page results. |
-| `POST /documents/search`, `POST /documents/ask` | Search extracted passages or generate a grounded answer. |
-| `POST /documents/research` and `/documents/research/{run_id}/*` | Start and manage a Document Intelligence research run. |
-| `GET /documents/{id}/versions/{version_id}/pages/{page_number}` | Read a cited page from an exact document version. |
-
-See `/docs` for request and response schemas. Research behavior and limits are
-described in the [operations guide](docs/commands.md#run-document-intelligence-research).
-
-## Development
-
-Run the test suite against the separately configured test database:
+For background processing, start a worker in another terminal from `backend/`:
 
 ```bash
-DOCUMENT_LIBRARY_ENV=test uv run alembic upgrade head
-DOCUMENT_LIBRARY_ENV=test uv run pytest
+uv run --locked celery -A app.core.celery_app worker --pool=solo
 ```
 
-The test fixtures verify the selected database name before database-backed
-tests write data. Follow the repository's database approval requirements
-before automated PostgreSQL access or migrations.
+For a small local setup without Redis or a worker, set `INGESTION_MODE=inline` in `backend/.env`. Inline mode processes queued documents in the API process.
 
-Frontend checks:
+On the first run, open the frontend and choose **Create account**. Signup is available only while the installation has no account; subsequent visits use **Log in**.
+
+### Start the frontend
+
+In another terminal:
 
 ```bash
-npm --prefix frontend-react run lint
-npm --prefix frontend-react run build
+cd frontend-react
+npm ci
+npm run dev
 ```
 
-Python benchmark runners are in `scripts/`; benchmark inputs and reports are
-under `benchmarks/` and `data/`.
+Vite serves the UI and proxies `/api` requests to `http://127.0.0.1:8000`, preserving the `/api/v1` path. Set `DOCUMENT_API_PROXY_TARGET` if the backend uses a different address. For a separately hosted frontend, set `VITE_API_BASE_URL` at build time to the full versioned API URL and configure `FRONTEND_ORIGIN` on the backend.
+
+## Providers and storage
+
+Provider settings are defined in [backend/app/core/config.py](backend/app/core/config.py) and documented in [backend/.env.example](backend/.env.example). The default LLM provider is Groq; set `GROQ_API_KEY` and an allowed `GROQ_MODEL`. Embeddings can use local, OpenAI, Gemini, or mock providers. OCR supports Tesseract, EasyOCR, PaddleOCR, or mock. Vision processing is optional. Storage can use the local filesystem or S3-compatible object storage.
+
+Mock LLM, embedding, and OCR providers are useful for development and deterministic browser checks. If using hosted or mock embeddings and you want to skip optional local embedding model dependencies, install with `uv sync --locked --no-group local-embeddings`. Changing `.env` values on a running server may require a restart; the documented local Uvicorn command watches that file.
+
+## Tests and checks
+
+```bash
+(cd backend && uv run --locked python -m pytest)
+(cd frontend-react && npm run build)
+(cd frontend-react && npm run lint)
+```
+
+Backend database tests use PostgreSQL. Set `SKIP_DB_TESTS=1` for a faster run without database-dependent coverage. The browser integration test requires a running frontend and a backend connected to a dedicated test database:
+
+```bash
+(cd frontend-react && npm run test:e2e -- http://127.0.0.1:5173)
+```
+
+Use mock LLM, embedding, and OCR providers, local storage, and inline ingestion for that browser run. The test creates an account on an empty instance and uploads its own fixtures; do not point it at a workspace containing data you need to keep. Set `CHROME_BIN` if Chromium is installed outside the runner's default locations.
+
+## Deployment notes
+
+Install backend production dependencies from `backend/` with `uv sync --locked --no-dev` (add `--no-group local-embeddings` when using hosted embeddings). Run Alembic migrations before starting the API. Set `ENV=production`, a generated `SECRET_KEY` of at least 32 random characters, database and provider credentials, and the correct frontend origin. Configure durable storage for the deployment; local storage is tied to the lifetime and filesystem of the host.
+
+Build the frontend with `npm run build` and serve `frontend-react/dist`. The web host must route SPA paths such as `/ask`, `/documents/:id`, and `/share/:token` to `index.html`. Keep API proxy paths intact and disable response buffering for chat event streams. In Celery mode, deploy Redis and at least one worker alongside the API.
+
+
