@@ -4,7 +4,7 @@ import logging
 import mimetypes
 import os
 import uuid
-from typing import List, Literal, Optional
+from typing import List, Optional
 from urllib.parse import quote
 
 from fastapi import (
@@ -28,7 +28,7 @@ from app.models import Chunk
 from app.models import Document
 from app.models import DocumentsRepository
 from app.models import User
-from app.schemas import ChunkContextOut, DocumentOut, DocumentReindex, DocumentUpdate
+from app.schemas import ChunkContextOut, ChunkStrategy, DocumentOut, DocumentReindex, DocumentUpdate
 from app.core.config import settings
 from app.services import audit, uploads
 from app.services.storage import (
@@ -40,6 +40,7 @@ from app.services.storage import (
     get_storage,
     new_key,
 )
+from app.services.topics import INFORMATION_JOB_KEY
 from app.tasks import ingestion
 
 
@@ -99,7 +100,7 @@ async def upload_documents(
     request: Request,
     documents_repository_id: uuid.UUID = Form(...),
     files: List[UploadFile] = File(...),
-    chunk_strategy: Literal["fixed_size", "sentence", "markdown"] = Form("fixed_size"),
+    chunk_strategy: ChunkStrategy = Form(settings.DEFAULT_CHUNK_STRATEGY),
     chunk_size: int = Form(500, ge=50, le=4000),
     chunk_overlap: int = Form(50, ge=0, le=1000),
     db: AsyncSession = Depends(deps.get_db),
@@ -367,15 +368,18 @@ async def preview_document(
     return StreamingResponse(chunks, media_type=media_type, headers=headers)
 
 
-async def get_org_document(db: AsyncSession, document_id: uuid.UUID, user: User) -> Document:
+async def get_org_document(
+    db: AsyncSession, document_id: uuid.UUID, user: User, *, for_update: bool = False,
+) -> Document:
     """Load a document, but only from the caller's own organization."""
-    row = (
-        await db.execute(
-            select(Document)
-            .join(DocumentsRepository, Document.documents_repository_id == DocumentsRepository.id)
-            .where(Document.id == document_id, DocumentsRepository.org_id == user.org_id)
-        )
-    ).scalar_one_or_none()
+    query = (
+        select(Document)
+        .join(DocumentsRepository, Document.documents_repository_id == DocumentsRepository.id)
+        .where(Document.id == document_id, DocumentsRepository.org_id == user.org_id)
+    )
+    if for_update:
+        query = query.with_for_update(of=Document).execution_options(populate_existing=True)
+    row = (await db.execute(query)).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
     return row
@@ -464,7 +468,7 @@ async def reindex_document(
     current_user: User = Depends(deps.get_current_active_user),
 ):
     """Process a document again from its stored file."""
-    document = await get_org_document(db, document_id, current_user)
+    document = await get_org_document(db, document_id, current_user, for_update=True)
 
     if (document.meta_data or {}).get("quarantined"):
         raise HTTPException(
@@ -486,6 +490,7 @@ async def reindex_document(
         raise HTTPException(status_code=422, detail="chunk_overlap must be smaller than chunk_size.")
     meta.update(options)
     meta.pop("error", None)
+    meta.pop(INFORMATION_JOB_KEY, None)
     document.meta_data = meta
     document.status = "pending"
     document.error_message = None
@@ -501,6 +506,34 @@ async def reindex_document(
     await db.refresh(document)
 
     _queue_for_processing(document.id, background_tasks)
+    return document
+
+
+@router.post(
+    "/{document_id}/information",
+    response_model=DocumentOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(deps.rate_limit_by_user("upload"))],
+)
+async def analyze_document_information(
+    document_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_active_user),
+):
+    document = await get_org_document(db, document_id, current_user, for_update=True)
+    if not ingestion.information_enabled():
+        raise HTTPException(status_code=409, detail="Hosted topic analysis is disabled or the model is not configured.")
+    if document.status != "completed":
+        raise HTTPException(status_code=409, detail="Topic analysis requires an indexed document.")
+    metadata = dict(document.meta_data or {})
+    if (metadata.get(INFORMATION_JOB_KEY) or {}).get("state") in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="Topic analysis is already queued or running.")
+    job_id = ingestion.queue_information(metadata)
+    document.meta_data = metadata
+    await db.commit()
+    await db.refresh(document)
+    background_tasks.add_task(ingestion.submit_information, str(document_id), job_id)
     return document
 
 

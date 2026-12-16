@@ -63,6 +63,8 @@ Follow these rules strictly:
    the question back to the user, and do not add a preamble.
 6. {UNTRUSTED_CONTENT_RULE}
 7. {TABLES_AND_CHARTS_RULE}
+8. A section title gives navigation context. A mention of a document type,
+   such as invoices in an ERP manual, does not establish that an actual record is present.
 """
 
 HISTORY_MESSAGES = 6
@@ -94,6 +96,11 @@ def wrap_excerpt(content: str, source: str) -> str:
         f"{neutralize(content)}\n"
         f"</{EXCERPT_TAG}>"
     )
+
+
+def section_navigation(metadata: dict | None) -> str:
+    heading = (metadata or {}).get("section_heading")
+    return f"Navigation context only, not citable: {wrap_excerpt(heading, 'section heading')}\n" if heading else ""
 
 
 def _class_names(exc: BaseException) -> set:
@@ -199,9 +206,8 @@ class LLMService:
 
             location = f"{filename}, page {page}" if page else filename
 
-            parts.append(
-                f"EXCERPT [{index}]:\n{wrap_excerpt(chunk.get('content') or '', location)}"
-            )
+            context = section_navigation(chunk.get("meta_data"))
+            parts.append(f"{context}EXCERPT [{index}]:\n{wrap_excerpt(chunk.get('content') or '', location)}")
 
         excerpt_block = "\n\n".join(parts)
 
@@ -387,13 +393,13 @@ class LLMService:
     async def _with_retries(cls, client, model: str, messages: List[Dict[str, str]], **extra):
         """One model, retried on transient failures with exponential backoff."""
         attempt = 0
+        extra.setdefault("max_tokens", settings.LLM_MAX_TOKENS)
         while True:
             try:
                 return await client.chat.completions.create(
                     model=model,
                     messages=messages,
                     temperature=settings.LLM_TEMPERATURE,
-                    max_tokens=settings.LLM_MAX_TOKENS,
                     **extra,
                 )
             except Exception as exc:

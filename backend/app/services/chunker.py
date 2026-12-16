@@ -4,6 +4,8 @@ from typing import Any, Dict, List
 
 import tiktoken
 
+from app.services.topics import section_heading
+
 
 class ChunkerService:
     """Splits extracted document text into embeddable chunks."""
@@ -17,7 +19,7 @@ class ChunkerService:
     @classmethod
     def count_tokens(cls, text: str) -> int:
         """How many tokens is this text?"""
-        return len(cls._encoder.encode(text))
+        return len(cls._encoder.encode_ordinary(text))
 
 
     @classmethod
@@ -29,13 +31,15 @@ class ChunkerService:
         chunk_overlap: int = 50,
     ) -> List[Dict[str, Any]]:
         """Split a document's full text into chunks."""
+        strategy = strategy.lower()
+        if strategy == "topic":
+            return StreamingChunker(strategy, chunk_size, chunk_overlap).feed(text, None)
+
         parts = cls._page_pattern.split(text)
         parts = [part.strip() for part in parts if part.strip()]
 
         if not parts:
             return []
-
-        strategy = strategy.lower()
 
         if strategy == "markdown":
             return cls._markdown_chunking(text)
@@ -71,7 +75,7 @@ class ChunkerService:
         start_chunk_index: int,
     ) -> List[Dict[str, Any]]:
         """Slice the page into fixed token windows that overlap slightly."""
-        tokens = cls._encoder.encode(text)
+        tokens = cls._encoder.encode_ordinary(text)
         total_tokens = len(tokens)
 
         if total_tokens == 0:
@@ -260,16 +264,26 @@ class StreamingChunker:
 
     def __init__(self, strategy: str, chunk_size: int, chunk_overlap: int):
         self.strategy = strategy.lower()
-        if self.strategy not in ("fixed_size", "sentence", "markdown"):
+        if self.strategy not in ("fixed_size", "sentence", "markdown", "topic"):
             raise ValueError(f"Unsupported chunking strategy: {strategy}")
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.next_index = 0
         self._state: Dict[str, Any] = {"header": "Intro"}
+        self._section_heading: str | None = None
 
     def feed(self, text: str, page_number: "int | None", extra_meta: "Dict[str, Any] | None" = None) -> List[Dict[str, Any]]:
         """The chunks of one segment, numbered after every chunk so far."""
-        if page_number is None:
+        if self.strategy == "topic":
+            pages = (
+                enumerate((part for part in ChunkerService._page_pattern.split(text) if part.strip()), 1)
+                if page_number is None
+                else ((page_number, text),)
+            )
+            chunks = []
+            for page, page_text in pages:
+                chunks.extend(self._topic_chunks(page_text, page, self.next_index + len(chunks), extra_meta))
+        elif page_number is None:
             chunks = ChunkerService.chunk_document(
                 text, strategy=self.strategy, chunk_size=self.chunk_size, chunk_overlap=self.chunk_overlap
             )
@@ -299,4 +313,48 @@ class StreamingChunker:
             for chunk in chunks:
                 chunk["meta_data"].update(extra_meta)
         self.next_index += len(chunks)
+        return chunks
+
+    def _topic_chunks(
+        self, text: str, page: int, start_index: int, metadata: dict | None
+    ) -> List[Dict[str, Any]]:
+        """Preserve section context across pages and stop overlap at section boundaries."""
+        chunks: List[Dict[str, Any]] = []
+        lines: list[str] = []
+        headings: list[str] = []
+        next_heading: str | None = None
+        tabular = bool((metadata or {}).get("rows"))
+
+        def flush() -> None:
+            content = "\n".join(lines).strip()
+            if not content:
+                return
+            windows = ChunkerService._fixed_size_chunking_single_page(
+                content, self.chunk_size, self.chunk_overlap, page, start_index + len(chunks)
+            )
+            if self._section_heading:
+                for chunk in windows:
+                    chunk["meta_data"]["section_heading"] = self._section_heading
+            chunks.extend(windows)
+
+        for line in text.splitlines():
+            heading = None if tabular else section_heading(line)
+            if heading:
+                headings.append(line)
+                next_heading = heading
+                continue
+            if headings and line.strip():
+                flush()
+                lines[:] = headings
+                self._section_heading = next_heading
+                headings.clear()
+                next_heading = None
+            lines.append(line)
+        if headings:
+            if not any(line.strip() for line in lines):
+                self._section_heading = None
+            lines.extend(headings)
+        flush()
+        if next_heading and len(headings) == 1:
+            self._section_heading = next_heading
         return chunks

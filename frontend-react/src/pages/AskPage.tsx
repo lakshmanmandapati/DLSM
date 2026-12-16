@@ -1,10 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, Download, Ellipsis, Folder, PanelLeft, Paperclip, Plus, Search, Square, X } from 'lucide-react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useOutletContext, useSearchParams } from 'react-router-dom'
 import * as chat from '../api/ask'
 import { downloadFile, errorMessage, type Authorization } from '../api/client'
-import { listDocuments, listRepositories } from '../api/documents'
+import { listDocuments } from '../api/documents'
 import { DocumentSelection } from '../components/documents/DocumentSelection'
+import type { WorkspaceContext } from '../components/layout/AppShell'
 import { AgentActivity, Answer, AnswerHeading, Sources } from '../components/research/Answer'
 import { AnswerMarkdown } from '../components/research/AnswerMarkdown'
 import { SharePanel } from '../components/workspace/SharePanel'
@@ -31,9 +32,7 @@ function isNarrowAskLayout() {
 
 export function AskPage() {
   const { authorization } = useAuth()
-  const [params] = useSearchParams()
-  const repositories = useResource(authorization ? 'repositories' : null, (signal) => listRepositories(authorization!, signal))
-  const repository = repositories.data?.find((item) => item.id === params.get('repository')) ?? repositories.data?.[0]
+  const { repositories, repository } = useOutletContext<WorkspaceContext>()
 
   return <div className="workspace ask-workspace">
     <h1 className="sr-only">Ask your documents</h1>

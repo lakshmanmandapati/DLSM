@@ -220,6 +220,19 @@ class TestReadiness:
         assert response.status_code == 503
         assert response.json()["components"]["celery_worker"]["required"] is True
 
+    async def test_profiling_worker_cannot_replace_ingestion_worker(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from app.core.celery_app import celery_app
+
+        queues = {"profiling@worker": [{"name": "profiling"}]}
+        monkeypatch.setattr(celery_app.control, "inspect", lambda **kwargs: SimpleNamespace(active_queues=lambda: queues))
+        with pytest.raises(RuntimeError, match="ingestion queue"):
+            await health.check_celery_worker()
+
+        queues["ingestion@worker"] = [{"name": celery_app.conf.task_default_queue}]
+        await health.check_celery_worker()
+
     async def test_a_hanging_check_times_out(self, client, monkeypatch):
         monkeypatch.setattr(settings, "INGESTION_MODE", "inline")
         monkeypatch.setattr(settings, "READINESS_TIMEOUT_SECONDS", 0.05)

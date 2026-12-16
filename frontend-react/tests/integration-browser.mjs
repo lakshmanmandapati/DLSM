@@ -218,6 +218,11 @@ try {
   await link('Back to library')
   await goto(`/?repository=${repository}`)
   await text('2 documents · 2 ready')
+  assert.ok(!requests.some(({ url }) => new URL(url).pathname === api + `/documents_repositories/${repository}/information`))
+  await click('Information in this repository')
+  await text('No topics identified yet.')
+  assert.ok(requests.some(({ url }) => new URL(url).pathname === api + `/documents_repositories/${repository}/information`))
+  await click('Information in this repository')
   assert.equal(await javascript("document.querySelectorAll('a[href^=\"/compare\"]').length"), 0)
   await link('inventory.txt')
   await text('Extracted passages')
@@ -412,7 +417,10 @@ try {
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
   assert.ok(await javascript('document.documentElement.scrollWidth <= window.innerWidth'))
   assert.deepEqual(await javascript("[...document.querySelectorAll('nav[aria-label=Primary] a')].map(link => link.getAttribute('aria-label'))"),
-    ['Library', 'Ask', 'Search', 'Share links'])
+    ['Library', 'Ask', 'Search'])
+  await javascript("document.querySelector('header details summary').click()")
+  await until("document.querySelector('header details[open] a[href=\"/shares\"]')?.getClientRects().length")
+  await javascript("document.querySelector('header details[open] summary').click()")
   await call('Emulation.clearDeviceMetricsOverride')
   await javascript(`(() => {
     const key = ${JSON.stringify(storageKey)};

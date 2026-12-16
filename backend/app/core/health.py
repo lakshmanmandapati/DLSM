@@ -32,14 +32,15 @@ async def check_redis() -> None:
 
 
 async def check_celery_worker() -> None:
-    """Ask the workers to answer a ping. At least one must reply."""
+    """Require a worker subscribed to the document ingestion queue."""
     from app.core.celery_app import celery_app
 
     replies = await asyncio.to_thread(
-        celery_app.control.ping, timeout=settings.READINESS_TIMEOUT_SECONDS
+        celery_app.control.inspect(timeout=settings.READINESS_TIMEOUT_SECONDS / 2).active_queues,
     )
-    if not replies:
-        raise RuntimeError("no Celery worker replied")
+    default_queue = celery_app.conf.task_default_queue
+    if not any(queue.get("name") == default_queue for queues in (replies or {}).values() for queue in queues):
+        raise RuntimeError("no worker is subscribed to the ingestion queue")
 
 
 class StorageCheckFailed(Exception):

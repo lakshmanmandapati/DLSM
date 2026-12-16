@@ -4,7 +4,7 @@ import re
 from typing import List, Literal, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_SECRET_KEY = "7e15291b0f19c25f1b1c55bc6d01e1498b671a532321bc36efc0d8f07df590ad"
@@ -150,6 +150,8 @@ class Settings(BaseSettings):
     INGESTION_INLINE_SWEEP_SECONDS: int = 60
 
     LLM_PROVIDER: Literal["groq", "mock"] = "groq"
+    INFORMATION_PROFILING_ENABLED: bool = False
+    INFORMATION_PROFILE_TIMEOUT_SECONDS: int = Field(default=600, gt=0)
 
     GROQ_API_KEY: str = ""
 
@@ -185,7 +187,7 @@ class Settings(BaseSettings):
 
     QUERY_REWRITE_ENABLED: bool = True
 
-    DEFAULT_CHUNK_STRATEGY: Literal["fixed_size", "sentence", "markdown"] = "fixed_size"
+    DEFAULT_CHUNK_STRATEGY: Literal["topic", "fixed_size", "sentence", "markdown"] = "topic"
 
     DEFAULT_CHUNK_SIZE: int = 500
 

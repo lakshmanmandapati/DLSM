@@ -191,6 +191,21 @@ class TestStreamingExtraction:
 
 
 class TestStreamingChunker:
+    def test_topic_chunks_group_headings_without_body(self):
+        chunker = StreamingChunker("topic", 500, 50)
+        chunks = chunker.feed("# Finance Reports\n## Accounts Payable\n## Cash Management\n", 1)
+        assert len(chunks) == 1
+        assert "Accounts Payable" in chunks[0]["content"] and "Cash Management" in chunks[0]["content"]
+
+    def test_topic_chunks_keep_heading_context_without_changing_the_source_page(self):
+        chunker = StreamingChunker("topic", 500, 50)
+        first = chunker.feed("# Payment Terms\nPayment is due in thirty days.", 1)
+        second = chunker.feed("Use the account number shown on the order.", 2)
+        assert first[0]["page_number"] == 1
+        assert second[0]["page_number"] == 2
+        assert second[0]["meta_data"]["section_heading"] == "Payment Terms"
+        assert "Payment Terms" not in second[0]["content"]
+
     def test_numbering_continues_across_segments(self):
         chunker = StreamingChunker("fixed_size", 50, 5)
         first = chunker.feed("word " * 120, 1)

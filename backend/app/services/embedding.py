@@ -139,53 +139,31 @@ class EmbeddingService:
         """Generate embeddings using a model running on THIS server."""
         try:
             model = cls._load_local_model()
-
-            embeddings = model.encode(
-                texts,
-                batch_size=settings.EMBEDDING_BATCH_SIZE,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-            )
-
-            return embeddings.tolist()
-
-        except ImportError:
-            logger.warning(
-                "sentence-transformers is not installed. "
-                "Run `uv sync --locked --group local-embeddings` in backend/. Using mock vectors."
-            )
-            return cls._get_mock_embeddings(texts)
-        except Exception as exc:
-            logger.warning(f"Local embedding failed: {exc}. Using mock vectors.")
-            return cls._get_mock_embeddings(texts)
+        except ImportError as exc:
+            raise RuntimeError(
+                "Local embeddings require sentence-transformers. "
+                "Install the local-embeddings dependency group and reindex."
+            ) from exc
+        embeddings = model.encode(
+            texts,
+            batch_size=settings.EMBEDDING_BATCH_SIZE,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+        )
+        return embeddings.tolist()
 
 
     @classmethod
     def _get_openai_embeddings(cls, texts: List[str]) -> List[List[float]]:
         """Generate embeddings by calling OpenAI's hosted API over the network."""
-        try:
-            if not settings.OPENAI_API_KEY:
-                logger.warning(
-                    "OPENAI_API_KEY is missing from .env. "
-                    "Using mock vectors."
-                )
-                return cls._get_mock_embeddings(texts)
+        if not settings.OPENAI_API_KEY:
+            raise RuntimeError("OpenAI embeddings require an OpenAI API key. Configure it and reindex.")
+        from openai import OpenAI
 
-            from openai import OpenAI
-
-            client = OpenAI(api_key=settings.OPENAI_API_KEY)
-
-            response = client.embeddings.create(
-                input=texts,
-                model=settings.OPENAI_EMBEDDING_MODEL,
-            )
-
-            return [item.embedding for item in response.data]
-
-        except Exception as exc:
-            logger.warning(f"OpenAI API call failed: {exc}. Using mock vectors.")
-            return cls._get_mock_embeddings(texts)
+        client = OpenAI(api_key=settings.OPENAI_API_KEY)
+        response = client.embeddings.create(input=texts, model=settings.OPENAI_EMBEDDING_MODEL)
+        return [item.embedding for item in response.data]
 
 
     _GEMINI_BATCH = 100

@@ -6,9 +6,37 @@ export interface Repository {
   updated_at: string
 }
 
+interface RepositoryTopicSource {
+  document_id: string
+  chunk_id: string
+  filename: string
+  page_number: number | null
+}
+
 export interface RepositoryDetail extends Repository {
   document_count: number
   ready_count: number
+}
+
+export interface RepositoryInformation {
+  document_count: number
+  ready_count: number
+  profiled_count: number
+  partial_count: number
+  unavailable_count: number
+  unprofiled_count: number
+  pages_reviewed: number
+  total_pdf_pages: number
+  blank_pdf_pages: number
+  unreadable_pdf_pages: number
+  active_count: number
+  total_topics: number
+  topics: Array<RepositoryTopicSource & {
+    label: string
+    summary: string
+    document_count: number
+    sources: RepositoryTopicSource[]
+  }>
 }
 
 export interface DocumentProgress {
@@ -40,6 +68,11 @@ export interface DocumentRecord {
     chunk_overlap?: number
     quarantined?: boolean
     progress?: DocumentProgress
+    information_job?: {
+      state: string
+      reviewed: number
+      available: boolean
+    }
     [key: string]: unknown
   }
   error_message: string | null
@@ -48,7 +81,7 @@ export interface DocumentRecord {
   updated_at: string
 }
 
-export type ChunkStrategy = 'fixed_size' | 'sentence' | 'markdown'
+export type ChunkStrategy = 'topic' | 'fixed_size' | 'sentence' | 'markdown'
 export interface ChunkOptions {
   chunk_strategy?: ChunkStrategy
   chunk_size?: number

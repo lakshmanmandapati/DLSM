@@ -89,9 +89,11 @@ from app.services.llm import (
     UNTRUSTED_CONTENT_RULE,
     LLMService,
     clean_label,
+    section_navigation,
     wrap_excerpt,
 )
 from app.services.retrieval import RetrievalService
+from app.services.repository_information import get_repository_information
 
 NOT_FOUND_ANSWER = "I could not find that information in the uploaded documents."
 
@@ -100,6 +102,8 @@ logger = logging.getLogger(__name__)
 MAX_SECTION_CHUNKS = 10
 
 MAX_LISTED_DOCUMENTS = 50
+MAX_TOPIC_EXCERPTS = 8
+MAX_AGENT_TOPICS = 18
 
 AGENT_SYSTEM_PROMPT = f"""You are a precise enterprise document analyst with
 tools for searching a company's internal documents.
@@ -133,7 +137,11 @@ How to use your tools:
 - If a search returns nothing useful, rephrase it (synonyms, more specific
   terms) and search again before giving up.
 - list_documents: use it when the question names a file, asks what documents
-  exist, or you need a document_id to restrict a search to one file.
+  or information exist, or you need a document_id to restrict a search to one file.
+  It includes a topic inventory and example source passages. Topic labels and
+  document counts indicate discussion in indexed files, not verified transaction
+  records. Check the actual excerpts before claiming that an invoice, purchase
+  order or other record is present. Describe incomplete coverage when relevant.
 - read_document_section: use it to summarise a document or to read the text
   around an excerpt (each excerpt shows its document_id and chunk number).
 """
@@ -234,8 +242,9 @@ def _format_excerpt(number: int, chunk: Dict[str, Any]) -> str:
     filename = chunk.get("filename") or "unknown file"
     page = chunk.get("page_number")
     location = f"{filename}, page {page}" if page else filename
+    context = section_navigation(chunk.get("meta_data"))
     return (
-        f"EXCERPT [{number}] (document_id={chunk.get('document_id')}; "
+        f"{context}EXCERPT [{number}] (document_id={chunk.get('document_id')}; "
         f"chunk {chunk.get('chunk_index')}):\n"
         f"{wrap_excerpt(chunk.get('content') or '', location)}"
     )
@@ -336,7 +345,7 @@ async def search_documents_tool(
 
 
 async def list_documents_tool(deps: AgentDeps) -> str:
-    """List the documents in this documents_repository so the model can pick a file."""
+    """Discover documents, then provide an overview of the information they contain."""
     statement = (
         select(Document)
         .join(DocumentsRepository, Document.documents_repository_id == DocumentsRepository.id)
@@ -351,6 +360,29 @@ async def list_documents_tool(deps: AgentDeps) -> str:
         async with _tool_db(deps):
             result = await deps.db.execute(statement)
             documents = result.scalars().all()
+            information = await get_repository_information(
+                deps.db, deps.org_id, deps.documents_repository_id, deps.document_ids, limit=MAX_AGENT_TOPICS,
+            )
+            topic_ids = dict.fromkeys(topic.chunk_id for topic in information.topics)
+            topic_ids.update(dict.fromkeys(source.chunk_id for topic in information.topics for source in topic.sources))
+            evidence_ids = list(topic_ids)[:MAX_TOPIC_EXCERPTS]
+            evidence = []
+            if evidence_ids:
+                source_query = (
+                    select(Chunk, Document)
+                    .join(Document, Chunk.document_id == Document.id)
+                    .join(DocumentsRepository, Document.documents_repository_id == DocumentsRepository.id)
+                    .where(
+                        Chunk.id.in_(evidence_ids),
+                        Document.status == "completed",
+                        Document.documents_repository_id == deps.documents_repository_id,
+                        DocumentsRepository.org_id == deps.org_id,
+                    )
+                )
+                if deps.document_ids:
+                    source_query = source_query.where(Document.id.in_(deps.document_ids))
+                by_id = {row.id: _section_chunk(row, doc) for row, doc in await deps.db.execute(source_query)}
+                evidence = [by_id[chunk_id] for chunk_id in evidence_ids if chunk_id in by_id]
     except SQLAlchemyError as exc:
         logger.error("Agent tool list_documents failed", extra={"error": f"{type(exc).__name__}: {exc}"})
         deps.add_step("list_documents", {}, "Listing failed (database error)")
@@ -370,15 +402,48 @@ async def list_documents_tool(deps: AgentDeps) -> str:
             f"type {document.file_type}{page_text}; status {document.status})"
         )
 
-    deps.add_step(
-        "list_documents",
-        {},
-        f"Listed {len(documents)} document{'s' if len(documents) != 1 else ''}",
+    numbers = deps.register(evidence)
+    number_by_chunk = {chunk["chunk_id"]: number for chunk, number in zip(evidence, numbers, strict=True)}
+    topic_lines = []
+    for topic in information.topics:
+        references = [number_by_chunk[source.chunk_id] for source in topic.sources if source.chunk_id in number_by_chunk]
+        citations = "".join(f" [example excerpt {number}]" for number in references)
+        topic_lines.append(
+            f"- {clean_label(topic.label)} ({topic.document_count} profiled files){citations}. "
+            f"{clean_label(topic.summary, limit=400)}"
+        )
+    profile_scope = (
+        f"Information profile coverage: {information.profiled_count} of {information.ready_count} "
+        f"ready files; {information.document_count} files in scope."
     )
-    return (
-        "Documents in this documents_repository (only status 'completed' can be searched "
-        "or read):\n" + "\n".join(lines)
-    )
+    if information.total_pdf_pages:
+        profile_scope += f" Reviewed {information.pages_reviewed} of {information.total_pdf_pages} PDF pages."
+    if information.partial_count or information.profiled_count < information.ready_count:
+        profile_scope += " Content analysis is incomplete."
+    if information.total_topics > len(information.topics):
+        profile_scope += f" Showing {len(information.topics)} of {information.total_topics} topics."
+    overview = wrap_excerpt("\n".join(topic_lines) or "No topics profiled yet.", "repository topic inventory")
+    excerpts = [_format_excerpt(number, chunk) for chunk, number in zip(evidence, numbers, strict=True)]
+    deps.add_step("list_documents", {}, f"Listed {len(documents)} files and {len(topic_lines)} indexed topics")
+    return "\n\n".join([
+        "Documents in scope (only status 'completed' can be searched or read):\n" + "\n".join(lines),
+        profile_scope,
+        overview,
+        *excerpts,
+    ])
+
+
+def _section_chunk(row: Chunk, document: Document) -> dict[str, Any]:
+    return {
+        "chunk_id": row.id,
+        "document_id": document.id,
+        "filename": document.filename,
+        "page_number": row.page_number,
+        "chunk_index": row.chunk_index,
+        "content": row.content,
+        "score": 0.0,
+        "meta_data": row.meta_data,
+    }
 
 
 async def read_document_section_tool(
@@ -436,19 +501,7 @@ async def read_document_section_tool(
         deps.add_step("read_document_section", args, "No chunks at that position")
         return f"{document.filename} has no chunks from position {start_chunk} onwards."
 
-    chunks = [
-        {
-            "chunk_id": row.id,
-            "document_id": document.id,
-            "filename": document.filename,
-            "page_number": row.page_number,
-            "chunk_index": row.chunk_index,
-            "content": row.content,
-            "score": 0.0,
-            "meta_data": row.meta_data,
-        }
-        for row in rows
-    ]
+    chunks = [_section_chunk(row, document) for row in rows]
     numbers = deps.register(chunks)
     deps.add_step(
         "read_document_section",
@@ -503,7 +556,7 @@ def get_agent():
 
     @agent.tool
     async def list_documents(ctx: RunContext[AgentDeps]) -> str:
-        """List every document in the documents_repository with its id, type, pages and status."""
+        """List files and the information topics in scope, with coverage and example excerpts."""
         return await list_documents_tool(ctx.deps)
 
     @agent.tool

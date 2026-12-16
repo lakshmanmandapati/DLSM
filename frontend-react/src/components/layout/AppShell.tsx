@@ -11,10 +11,18 @@ import {
   Moon,
   Sun,
 } from 'lucide-react'
-import { Link, NavLink, Outlet, useMatch, useNavigate } from 'react-router-dom'
+import { Link, NavLink, Outlet, useMatch, useNavigate, useSearchParams } from 'react-router-dom'
+import { listRepositories } from '../../api/documents'
 import { useAuth } from '../../context/useAuth'
+import { useResource } from '../../hooks/useResource'
+import type { Repository } from '../../types/document'
 
 type Theme = 'light' | 'dark'
+
+export type WorkspaceContext = {
+  repositories: ReturnType<typeof useResource<Repository[]>>
+  repository: Repository | undefined
+}
 
 const NAV_ITEMS = [
   { to: '/', label: 'Library', icon: FolderOpen, end: true },
@@ -33,9 +41,26 @@ function readTheme(): Theme {
 export function AppShell() {
   const [theme, setTheme] = useState<Theme>(readTheme)
   const [isLoggingOut, setIsLoggingOut] = useState(false)
-  const { user, logout } = useAuth()
+  const [lastRepositoryId, setLastRepositoryId] = useState<string>()
+  const { authorization, user, logout } = useAuth()
   const navigate = useNavigate()
+  const [params] = useSearchParams()
   const isAsk = useMatch('/ask') !== null
+  const isLibrary = useMatch('/') !== null
+  const isRepositoryPage = isAsk || isLibrary
+  const repositories = useResource(authorization && isRepositoryPage ? (isAsk ? 'ask' : 'library') : null,
+    (signal) => listRepositories(authorization!, signal))
+  const availableRepositories = repositories.data
+  const requestedRepositoryId = isRepositoryPage ? params.get('repository') : null
+  const repository = availableRepositories?.find((item) => item.id === requestedRepositoryId)
+    ?? availableRepositories?.find((item) => item.id === lastRepositoryId)
+    ?? availableRepositories?.[0]
+  const repositoryId = repository?.id
+  if (availableRepositories && repositoryId !== lastRepositoryId) setLastRepositoryId(repositoryId)
+
+  const navigationRepositoryId = availableRepositories ? repositoryId : requestedRepositoryId ?? lastRepositoryId
+  const repositorySearch = navigationRepositoryId ? `?${new URLSearchParams({ repository: navigationRepositoryId })}` : ''
+  const workspace: WorkspaceContext = { repositories, repository }
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -54,17 +79,17 @@ export function AppShell() {
   }
 
   return (
-    <div className={`bg-transparent text-slate-900 ${isAsk ? 'grid h-dvh grid-rows-[auto_minmax(0,1fr)]' : 'min-h-screen'}`}>
-      <header className="sticky top-0 z-30 bg-transparent px-3 py-3 sm:px-6">
+    <div className={`bg-transparent text-slate-900 ${isRepositoryPage ? 'grid h-dvh grid-rows-[auto_minmax(0,1fr)]' : 'min-h-screen'}`}>
+      <header className="sticky top-0 z-30 min-w-0 bg-transparent px-3 py-3 sm:px-6">
         <div className="mx-auto flex max-w-7xl justify-center">
           <div className="flex max-w-full items-center gap-1 rounded-full border border-slate-200/80 bg-white/60 p-1.5 shadow-sm backdrop-blur-md sm:gap-2 sm:px-2">
-            <Link to="/" aria-label="Home" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-indigo-700 transition hover:bg-indigo-50">
+            <Link to={`/${repositorySearch}`} aria-label="Home" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-indigo-700 transition hover:bg-indigo-50">
               <BookOpen size={20} aria-hidden />
             </Link>
 
             <nav aria-label="Primary" className="flex min-w-0 items-center gap-0.5 overflow-x-auto sm:gap-1">
             {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
-              <NavLink key={to} to={to} end={end} aria-label={label} title={label} className={({ isActive }) => [
+              <NavLink key={to} to={to === '/' || to === '/ask' ? to + repositorySearch : to} end={end} aria-label={label} title={label} className={({ isActive }) => [
                 'flex shrink-0 items-center gap-2 rounded-full px-2.5 py-2 text-sm font-medium transition sm:px-3.5',
                 isActive ? 'bg-white text-indigo-700 shadow-sm ring-1 ring-slate-200' : 'text-slate-600 hover:bg-white/80 hover:text-slate-900',
               ].join(' ')}>
@@ -106,8 +131,8 @@ export function AppShell() {
           </div>
         </div>
       </header>
-      <main className={isAsk ? 'min-h-0 min-w-0' : 'mx-auto min-w-0 max-w-7xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7'}>
-        <Outlet />
+      <main className={isAsk ? 'min-h-0 min-w-0' : `mx-auto min-w-0 max-w-7xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7${isLibrary ? ' library-main w-full min-h-0' : ''}`}>
+        <Outlet context={workspace} />
       </main>
     </div>
   )

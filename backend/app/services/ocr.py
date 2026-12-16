@@ -96,11 +96,7 @@ class OCRService:
             return pytesseract.image_to_string(image)
 
         except Exception as exc:
-            logger.warning(
-                f"Tesseract failed or is not installed: {exc}. "
-                f"Falling back to mock OCR."
-            )
-            return cls._ocr_mock(image_bytes)
+            raise RuntimeError("Tesseract could not read this image. Check the OCR installation and reindex.") from exc
 
 
     @classmethod
@@ -114,12 +110,8 @@ class OCRService:
             results = reader.readtext(image_bytes, detail=0)
             return "\n".join(results)
 
-        except ImportError:
-            logger.warning("easyocr is not installed. Falling back to mock OCR.")
-            return cls._ocr_mock(image_bytes)
         except Exception as exc:
-            logger.warning(f"EasyOCR failed: {exc}. Falling back to mock OCR.")
-            return cls._ocr_mock(image_bytes)
+            raise RuntimeError("EasyOCR could not read this image. Check the OCR installation and reindex.") from exc
 
 
     @classmethod
@@ -145,12 +137,8 @@ class OCRService:
 
             return "\n".join(texts)
 
-        except ImportError:
-            logger.warning("paddleocr is not installed. Falling back to mock OCR.")
-            return cls._ocr_mock(image_bytes)
         except Exception as exc:
-            logger.warning(f"PaddleOCR failed: {exc}. Falling back to mock OCR.")
-            return cls._ocr_mock(image_bytes)
+            raise RuntimeError("PaddleOCR could not read this image. Check the OCR installation and reindex.") from exc
 
 
     @classmethod

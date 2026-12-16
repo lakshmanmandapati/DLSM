@@ -4,6 +4,7 @@ from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from app.core.config import settings
+from app.services.topics import with_section_context
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,11 @@ def rerank(
         return matches
 
     try:
-        scores = list(scorer([(query, match.get("content") or "") for match in matches]))
+        pairs = [
+            (query, with_section_context(match.get("content") or "", match.get("meta_data")))
+            for match in matches
+        ]
+        scores = list(scorer(pairs))
     except Exception as exc:
         logger.warning("Reranking failed; keeping the original order", extra={"error": repr(exc)})
         return matches

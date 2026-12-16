@@ -1,9 +1,9 @@
-import { canReindexDocument, isProcessing, readChunkSettings } from '../utils/documentOptions'
+import { canReindexDocument, isAnalyzingInformation, isProcessing, readChunkSettings } from '../utils/documentOptions'
 import { useEffect, useRef, useState } from 'react'
 import { Download, Eye } from 'lucide-react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { downloadFile, type Authorization } from '../api/client'
-import { deleteDocument, fetchOriginal, getChunks, getDocument, reindexDocument, renameDocument } from '../api/documents'
+import { analyzeDocumentInformation, deleteDocument, fetchOriginal, getChunks, getDocument, reindexDocument, renameDocument } from '../api/documents'
 import { ChunkSettings } from '../components/documents/ChunkSettings'
 import { DocumentStatusBadge } from '../components/documents/DocumentStatusBadge'
 import { Empty, Loading, PageHeading, Problem } from '../components/workspace/Workspace'
@@ -24,7 +24,8 @@ export function DocumentDetailPage() {
 }
 
 function DocumentDetail({ auth, id }: { auth: Authorization; id: string }) {
-  const resource = useResource(id, (signal) => getDocument(auth, id, signal), isProcessing)
+  const resource = useResource(id, (signal) => getDocument(auth, id, signal),
+    (data) => isProcessing(data) || isAnalyzingInformation(data))
   const action = useAction()
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
@@ -33,6 +34,7 @@ function DocumentDetail({ auth, id }: { auth: Authorization; id: string }) {
   const repository = document?.documents_repository_id
   const busyDocument = document ? isProcessing(document) : false
   const progress = document?.meta_data.progress
+  const information = document?.meta_data.information_job
   const paused = document?.status === 'pending' && progress?.stage === 'paused'
   const around = params.get('chunk') ?? undefined
   const requestedStart = Number(params.get('start') || 0)
@@ -71,12 +73,28 @@ function DocumentDetail({ auth, id }: { auth: Authorization; id: string }) {
             <p>{paused ? 'Paused, waiting to resume' : progress?.stage === 'embedding' ? 'Embedding passages' : progress?.stage === 'extracting' ? 'Extracting text' : 'Waiting for indexing'}</p>
             {progress?.stage === 'extracting' && typeof progress.pages_done === 'number' && <p>{progress.pages_done} segments processed</p>}
             {typeof progress?.total === 'number' && progress.total > 0 && progress.stage !== 'completed' &&
-              <progress className="w-full" aria-label="Passages embedded" value={progress.embedded ?? 0} max={progress.total} />}
+              <progress className="w-full"
+                aria-label="Passages embedded"
+                value={progress.embedded ?? 0}
+                max={progress.total} />}
             {paused && progress?.resume_at && <p>Resumes {formatDateTime(progress.resume_at)}</p>}
           </div>}
           {document.error_message && (busyDocument
             ? <p className="workspace-muted text-sm">{document.error_message}</p>
             : <Problem>{document.error_message}</Problem>)}
+          {document.status === 'completed' && information && (
+            isAnalyzingInformation(document)
+              ? <p className="workspace-muted text-sm" role="status">
+                {information.state === 'queued' ? 'Topic analysis queued' : `Analyzing topics · ${information.reviewed} passages reviewed`}
+              </p>
+              : information.available && information.state !== 'complete' && <button className="ws-button" type="button"
+                disabled={action.busy} onClick={() => void action.run(async () => {
+                  resource.replace(await analyzeDocumentInformation(auth, id))
+                  resource.reload()
+                })}>
+                {information.state === 'unprofiled' ? 'Analyze topics' : 'Retry topic analysis'}
+              </button>
+          )}
           <details className="ws-details">
             <summary>Technical metadata</summary>
             <div className="workspace-muted mt-2 break-all text-xs">{document.id}</div>

@@ -55,8 +55,9 @@ async def lifespan(_app: FastAPI):
     if sweeper is not None:
         sweeper.cancel()
         await asyncio.gather(sweeper, return_exceptions=True)
-    from app.tasks.ingestion import inline_queue
+    from app.tasks.ingestion import information_queue, inline_queue
 
+    await information_queue.stop()
     await inline_queue.stop()
 
 

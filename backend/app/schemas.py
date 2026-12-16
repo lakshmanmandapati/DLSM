@@ -1,8 +1,11 @@
 """Request and response shapes for the API (Pydantic)."""
 import datetime
 import uuid
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any, Dict, List, Literal, Optional
+
+from app.core.config import settings
+from app.services.topics import INFORMATION_JOB_KEY, INFORMATION_PROFILE_KEY
 
 
 # ---- token ----
@@ -148,6 +151,36 @@ class DocumentsRepositoryOut(DocumentsRepositoryBase):
     updated_at: datetime.datetime
 
 
+class RepositoryTopicSource(BaseModel):
+    document_id: uuid.UUID
+    chunk_id: uuid.UUID
+    filename: str
+    page_number: int | None = None
+
+
+class RepositoryTopic(RepositoryTopicSource):
+    label: str
+    summary: str
+    document_count: int
+    sources: List[RepositoryTopicSource] = Field(default_factory=list)
+
+
+class RepositoryInformation(BaseModel):
+    document_count: int = 0
+    ready_count: int = 0
+    profiled_count: int = 0
+    partial_count: int = 0
+    unavailable_count: int = 0
+    unprofiled_count: int = 0
+    pages_reviewed: int = 0
+    total_pdf_pages: int = 0
+    blank_pdf_pages: int = 0
+    unreadable_pdf_pages: int = 0
+    active_count: int = 0
+    total_topics: int = 0
+    topics: List[RepositoryTopic] = Field(default_factory=list)
+
+
 class DocumentsRepositoryDetail(DocumentsRepositoryOut):
     """GET /documents_repositories/{id} -- one documents_repository, with a summary of what is in it."""
 
@@ -198,6 +231,19 @@ class DocumentOut(DocumentBase):
 
     model_config = ConfigDict(from_attributes=True)
 
+    @field_validator("meta_data", mode="before")
+    @classmethod
+    def public_metadata(cls, value):
+        metadata = dict(value or {})
+        profile = metadata.pop(INFORMATION_PROFILE_KEY, None) or {}
+        job = metadata.get(INFORMATION_JOB_KEY) or {}
+        metadata[INFORMATION_JOB_KEY] = {
+            "state": job.get("state") or profile.get("status") or "unprofiled",
+            "reviewed": job.get("reviewed", profile.get("chunks_reviewed", 0)),
+            "available": settings.INFORMATION_PROFILING_ENABLED and settings.LLM_PROVIDER == "groq" and bool(settings.GROQ_API_KEY),
+        }
+        return metadata
+
     id: uuid.UUID
     documents_repository_id: uuid.UUID
 
@@ -226,10 +272,13 @@ class ChunkContextOut(BaseModel):
     content: str
 
 
+ChunkStrategy = Literal["topic", "fixed_size", "sentence", "markdown"]
+
+
 class DocumentReindex(BaseModel):
     """Optional body for POST /documents/{id}/reindex -- new chunking options."""
 
-    chunk_strategy: Optional[Literal["fixed_size", "sentence", "markdown"]] = None
+    chunk_strategy: Optional[ChunkStrategy] = None
     chunk_size: Optional[int] = Field(None, ge=50, le=4000)
     chunk_overlap: Optional[int] = Field(None, ge=0, le=1000)
 

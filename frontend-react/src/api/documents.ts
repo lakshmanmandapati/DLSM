@@ -1,5 +1,5 @@
 import type {
-  Chunk, ChunkOptions, DocumentRecord, EmbeddingMap, Repository, RepositoryDetail,
+  Chunk, ChunkOptions, DocumentRecord, EmbeddingMap, Repository, RepositoryDetail, RepositoryInformation,
   SearchRequest, SearchResponse,
 } from '../types/document'
 import { apiRequest, fetchDownload, query, type Authorization } from './client'
@@ -11,6 +11,8 @@ export const listRepositories = (auth: Authorization, signal?: AbortSignal) =>
   apiRequest<Repository[]>(repositories + '/', { auth, signal })
 export const getRepository = (auth: Authorization, id: string, signal?: AbortSignal) =>
   apiRequest<RepositoryDetail>(`${repositories}/${id}`, { auth, signal })
+export const getRepositoryInformation = (auth: Authorization, id: string, offset: number, limit: number, signal?: AbortSignal) =>
+  apiRequest<RepositoryInformation>(`${repositories}/${id}/information` + query({ offset, limit }), { auth, signal })
 export const saveRepository = (auth: Authorization, id: string | null, name: string) =>
   apiRequest<Repository>(id ? `${repositories}/${id}` : repositories + '/', {
     method: id ? 'PATCH' : 'POST', auth, body: { name },
@@ -30,6 +32,8 @@ export const deleteDocument = (auth: Authorization, id: string) =>
   apiRequest<void>(`${documents}/${id}`, { method: 'DELETE', auth })
 export const reindexDocument = (auth: Authorization, id: string, options: ChunkOptions) =>
   apiRequest<DocumentRecord>(`${documents}/${id}/reindex`, { method: 'POST', auth, body: options })
+export const analyzeDocumentInformation = (auth: Authorization, id: string) =>
+  apiRequest<DocumentRecord>(`${documents}/${id}/information`, { method: 'POST', auth })
 export const fetchOriginal = (auth: Authorization, id: string, signal?: AbortSignal) =>
   fetchDownload(`${documents}/${id}/preview`, auth, signal)
 export const getChunks = (auth: Authorization, id: string, options: { around?: string; start?: number }, signal?: AbortSignal) =>

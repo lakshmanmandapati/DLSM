@@ -79,10 +79,21 @@ uv run --locked uvicorn app.main:app --reload --reload-include '.env' --port 800
 For background processing, start a worker in another terminal from `backend/`:
 
 ```bash
-uv run --locked celery -A app.core.celery_app worker --pool=solo
+uv run --locked celery -A app.core.celery_app worker --pool=solo -Q celery
 ```
 
 For a small local setup without Redis or a worker, set `INGESTION_MODE=inline` in `backend/.env`. Inline mode processes queued documents in the API process.
+
+### Enable repository topic analysis
+
+Topic analysis is off by default. Set `INFORMATION_PROFILING_ENABLED=true` and configure the Groq model to allow indexed passages to be sent to it for analysis. Documents become searchable as soon as their embeddings are ready. A separate job builds the topic inventory. With Celery, run a second worker for that queue:
+
+```bash
+uv run --locked celery -A app.core.celery_app worker -n profiling@%h -Q profiling --concurrency=1
+uv run --locked celery -A app.core.celery_app beat
+```
+
+Run the worker and beat commands in separate terminals. Beat schedules recovery for interrupted jobs. Inline mode starts a separate topic worker and runs recovery automatically. Use **Analyze topics** or **Retry topic analysis** on a ready document to build or resume its inventory using the existing passages.
 
 On the first run, open the frontend and choose **Create account**. Signup is available only while the installation has no account; subsequent visits use **Log in**.
 

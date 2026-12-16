@@ -5,8 +5,9 @@ export function ChunkSettings({ defaults }: { defaults?: ChunkOptions }) {
     <summary>Chunking options</summary>
     <div className="workspace-fields mt-3">
       <label className="ws-field">Strategy
-        <select name="chunk_strategy" defaultValue={defaults?.chunk_strategy ?? ''}>
+        <select name="chunk_strategy" defaultValue={defaults?.chunk_strategy ?? 'topic'}>
           <option value="">Use default</option>
+          <option value="topic">Topic-aware sections</option>
           <option value="fixed_size">Fixed size</option>
           <option value="sentence">Sentence</option>
           <option value="markdown">Markdown sections</option>

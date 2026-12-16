@@ -77,8 +77,22 @@ class TestLimits:
         result = DocumentExtractor.extract(str(path), "zip")
 
         assert "A" * 11 not in result.text
-        assert "a.txt (extraction failed" in result.text
+        assert "a.txt" not in result.text
+        assert "a.txt (extraction failed)" in result.metadata["skipped_entries"]
         assert "good text" in result.text
+
+    def test_failed_ocr_member_is_recorded_but_its_error_is_not_indexable(self, tmp_path, monkeypatch):
+        from app.services.ocr import OCRService
+
+        def fail(_cls, _data):
+            raise RuntimeError("OCR backend unavailable")
+
+        monkeypatch.setattr(OCRService, "ocr_image", classmethod(fail))
+        archive = make_zip(tmp_path / "scans.zip", {"scan.png": b"image", "good.txt": "valid text"})
+        result = DocumentExtractor.extract(archive, "zip")
+        assert "OCR backend unavailable" not in result.text
+        assert result.metadata["files_extracted"] == ["good.txt"]
+        assert result.metadata["skipped_entries"] == ["scan.png (extraction failed or no readable text)"]
 
 
 class TestUnsafeMembers:

@@ -5,7 +5,7 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
 
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -41,24 +41,28 @@ class RetrievalService:
         widen = hybrid or settings.RERANKER != "off"
         candidates = max(top_k, settings.RETRIEVAL_CANDIDATES) if widen else top_k
 
-        query_vector = await asyncio.to_thread(EmbeddingService.get_embedding, query)
-        model_name = EmbeddingService.current_model_name()
-
-        if not query_vector:
-            logger.warning("Could not embed the query; returning no results")
+        try:
+            query_vector = await asyncio.to_thread(EmbeddingService.get_embedding, query)
+        except Exception as exc:
+            if not hybrid:
+                raise
+            logger.warning("Query embedding unavailable; using keyword search", extra={"error_type": type(exc).__name__})
+            query_vector = []
+        if not query_vector and not hybrid:
             return []
-
-        distance = ChunkEmbedding.embedding.cosine_distance(query_vector)
+        embedding_match = and_(
+            ChunkEmbedding.chunk_id == Chunk.id,
+            ChunkEmbedding.model_name == EmbeddingService.current_model_name(),
+        )
+        distance = ChunkEmbedding.embedding.cosine_distance(query_vector) if query_vector else literal(None)
 
         def scoped(statement):
             """The joins and filters EVERY query here shares -- written once, so"""
             statement = (
-                statement.join(ChunkEmbedding, ChunkEmbedding.chunk_id == Chunk.id)
-                .join(Document, Chunk.document_id == Document.id)
+                statement.join(Document, Chunk.document_id == Document.id)
                 .join(DocumentsRepository, Document.documents_repository_id == DocumentsRepository.id)
                 .where(DocumentsRepository.org_id == org_id)
                 .where(Document.status == "completed")
-                .where(ChunkEmbedding.model_name == model_name)
             )
             if documents_repository_id is not None:
                 statement = statement.where(Document.documents_repository_id == documents_repository_id)
@@ -68,39 +72,41 @@ class RetrievalService:
                 statement = statement.where(Document.id.in_(list(document_ids)))
             return statement
 
-        vector_statement = (
-            scoped(select(Chunk, Document, distance.label("distance")).select_from(Chunk))
-            .order_by(distance)
-            .limit(candidates)
-        )
-        vector_rows = (await db.execute(vector_statement)).all()
-
         rows: Dict[Any, Dict[str, Any]] = {}
         vector_ranking: List[Any] = []
-        for chunk, document, raw_distance in vector_rows:
-            similarity = 1.0 - float(raw_distance)
-            if similarity < min_score:
-                continue
-            rows[chunk.id] = _as_match(chunk, document, similarity)
-            vector_ranking.append(chunk.id)
+        if query_vector:
+            vector_statement = (
+                scoped(select(Chunk, Document, distance.label("distance")).select_from(Chunk))
+                .join(ChunkEmbedding, embedding_match)
+                .order_by(distance)
+                .limit(candidates)
+            )
+            for chunk, document, raw_distance in (await db.execute(vector_statement)).all():
+                similarity = 1.0 - float(raw_distance)
+                if similarity < min_score:
+                    continue
+                rows[chunk.id] = _as_match(chunk, document, similarity)
+                vector_ranking.append(chunk.id)
 
         keyword_ranking: List[Any] = []
         if hybrid:
             tsquery = func.websearch_to_tsquery(FTS_CONFIG, _keyword_query(query))
             rank = func.ts_rank_cd(fts_document(), tsquery)
+            statement = scoped(select(Chunk, Document, distance.label("distance")).select_from(Chunk))
+            if query_vector:
+                statement = statement.outerjoin(ChunkEmbedding, embedding_match)
             keyword_statement = (
-                scoped(
-                    select(Chunk, Document, distance.label("distance"), rank.label("rank"))
-                    .select_from(Chunk)
-                )
+                statement
                 .where(fts_document().op("@@")(tsquery))
                 .order_by(rank.desc())
                 .limit(candidates)
             )
             keyword_rows = (await db.execute(keyword_statement)).all()
-            for chunk, document, raw_distance, _rank in keyword_rows:
+            for chunk, document, raw_distance in keyword_rows:
                 keyword_ranking.append(chunk.id)
-                rows.setdefault(chunk.id, _as_match(chunk, document, 1.0 - float(raw_distance)))
+                rows.setdefault(chunk.id, _as_match(
+                    chunk, document, 1.0 - float(raw_distance) if raw_distance is not None else 0.0
+                ))
 
         fused = reciprocal_rank_fusion(
             [vector_ranking, keyword_ranking], k=settings.RETRIEVAL_RRF_K

@@ -204,18 +204,20 @@ class DocumentExtractor:
             captions_left = settings.VISION_MAX_IMAGES_PER_DOCUMENT if vision.enabled() else 0
             ocr_pages = 0
             captions = 0
+            blank_pdf_pages = []
 
             for index in range(page_count):
                 page = document.load_page(index)
                 text = page.get_text()
                 used_ocr = False
-                if len(text.strip()) < settings.OCR_CHAR_THRESHOLD_PER_PAGE and (
-                    page.get_images() or page.get_cdrawings()
-                ):
-                    ocr_text = OCRService.ocr_page(page)
-                    text = f"{text.strip()}\n{ocr_text}".strip()
-                    used_ocr = True
-                    ocr_pages += 1
+                if len(text.strip()) < settings.OCR_CHAR_THRESHOLD_PER_PAGE:
+                    if page.get_images() or page.get_cdrawings() or cls._image_coverage(page) > 0:
+                        ocr_text = OCRService.ocr_page(page)
+                        text = f"{text.strip()}\n{ocr_text}".strip()
+                        used_ocr = True
+                        ocr_pages += 1
+                    elif not text.strip():
+                        blank_pdf_pages.append(index + 1)
                 if captions_left > 0 and cls._image_coverage(page) >= settings.VISION_MIN_IMAGE_COVERAGE:
                     caption = vision.caption_image(OCRService.render_page(page))
                     if caption:
@@ -233,6 +235,7 @@ class DocumentExtractor:
                 )
             if captions:
                 info["vision_captions"] = captions
+            info["blank_pdf_pages"] = blank_pdf_pages
         finally:
             document.close()
             pymupdf.TOOLS.store_shrink(100)
@@ -244,10 +247,12 @@ class DocumentExtractor:
         from app.services import vision
 
         result = cls.extract_image(file_path, file_type)
+        if "error" in result.metadata:
+            raise ValueError(result.metadata["error"])
         info.update(result.metadata)
         info["needs_ocr"] = True
         text = result.text
-        if vision.enabled() and "error" not in result.metadata:
+        if vision.enabled():
             with open(file_path, "rb") as handle:
                 caption = vision.caption_image(handle.read())
             if caption:
@@ -680,14 +685,15 @@ class DocumentExtractor:
                             result = cls.extract_zip(inner_path, _depth + 1, budget)
                         else:
                             result = cls.extract(inner_path, extension)
+                        if result.metadata.get("error") or not result.text.strip():
+                            metadata["skipped_entries"].append(f"{display_name} (extraction failed or no readable text)")
+                            continue
                         texts.append(f"--- File: {display_name} ---\n{result.text}")
                         metadata["files_extracted"].append(display_name)
                     except UnsafeArchiveError:
                         raise
-                    except Exception as inner_error:
-                        texts.append(
-                            f"--- File: {display_name} (extraction failed: {inner_error}) ---"
-                        )
+                    except Exception:
+                        metadata["skipped_entries"].append(f"{display_name} (extraction failed)")
                     finally:
                         try:
                             os.remove(inner_path)
