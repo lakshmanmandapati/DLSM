@@ -39,6 +39,9 @@ def label_key(label: str) -> str:
 
 def with_section_context(content: str, metadata: dict | None) -> str:
     """Include section context for search while keeping the stored passage verbatim."""
+    path = (metadata or {}).get("section_path")
+    if path and len(path) > 1:
+        return f"Section: {' > '.join(path)}\n\n{content}"
     heading = (metadata or {}).get("section_heading")
     if heading and section_heading(content.split("\n", 1)[0]) != heading:
         return f"Section: {heading}\n\n{content}"

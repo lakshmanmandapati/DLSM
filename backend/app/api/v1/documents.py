@@ -101,8 +101,8 @@ async def upload_documents(
     documents_repository_id: uuid.UUID = Form(...),
     files: List[UploadFile] = File(...),
     chunk_strategy: ChunkStrategy = Form(settings.DEFAULT_CHUNK_STRATEGY),
-    chunk_size: int = Form(500, ge=50, le=4000),
-    chunk_overlap: int = Form(50, ge=0, le=1000),
+    chunk_size: int = Form(settings.DEFAULT_CHUNK_SIZE, ge=50, le=4000),
+    chunk_overlap: int = Form(settings.DEFAULT_CHUNK_OVERLAP, ge=0, le=1000),
     db: AsyncSession = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_active_user),
 ):

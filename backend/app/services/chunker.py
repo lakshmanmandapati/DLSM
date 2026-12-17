@@ -5,6 +5,8 @@ from typing import Any, Dict, List
 import tiktoken
 
 from app.services.topics import section_heading
+from app.services.layout import LayoutBlock, text_blocks
+from app.services.layout_chunker import LayoutRecursiveChunker
 
 
 class ChunkerService:
@@ -15,11 +17,30 @@ class ChunkerService:
     _page_pattern = re.compile(
         r"(?:\n|^)--- PAGE (?:BREAK|\d+ \((?:OCR|ocr)\)) ---\n?"
     )
+    _layout_page_pattern = re.compile(
+        r"(?:\n|^)--- PAGE (?:BREAK|(\d+) \((?:OCR|ocr)\)) ---\n?"
+    )
 
     @classmethod
     def count_tokens(cls, text: str) -> int:
         """How many tokens is this text?"""
         return len(cls._encoder.encode_ordinary(text))
+
+    @classmethod
+    def layout_pages(cls, text: str):
+        """Retain page numbers from OCR markers and ordinary page breaks."""
+        page, start = 1, 0
+        for marker in cls._layout_page_pattern.finditer(text):
+            part = text[start:marker.start()]
+            if part.strip():
+                yield page, part
+            if marker[1]:
+                page = int(marker[1])
+            elif marker.start() > 0:
+                page += 1
+            start = marker.end()
+        if text[start:].strip():
+            yield page, text[start:]
 
 
     @classmethod
@@ -32,7 +53,7 @@ class ChunkerService:
     ) -> List[Dict[str, Any]]:
         """Split a document's full text into chunks."""
         strategy = strategy.lower()
-        if strategy == "topic":
+        if strategy in ("topic", "layout_recursive"):
             return StreamingChunker(strategy, chunk_size, chunk_overlap).feed(text, None)
 
         parts = cls._page_pattern.split(text)
@@ -264,17 +285,33 @@ class StreamingChunker:
 
     def __init__(self, strategy: str, chunk_size: int, chunk_overlap: int):
         self.strategy = strategy.lower()
-        if self.strategy not in ("fixed_size", "sentence", "markdown", "topic"):
+        if self.strategy not in ("fixed_size", "sentence", "markdown", "topic", "layout_recursive"):
             raise ValueError(f"Unsupported chunking strategy: {strategy}")
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.next_index = 0
         self._state: Dict[str, Any] = {"header": "Intro"}
         self._section_heading: str | None = None
+        self._layout = (
+            LayoutRecursiveChunker(chunk_size, chunk_overlap, ChunkerService.count_tokens)
+            if self.strategy == "layout_recursive" else None
+        )
 
-    def feed(self, text: str, page_number: "int | None", extra_meta: "Dict[str, Any] | None" = None) -> List[Dict[str, Any]]:
+    def feed(self, text: str, page_number: "int | None", extra_meta: "Dict[str, Any] | None" = None,
+             blocks: list[LayoutBlock] | None = None) -> List[Dict[str, Any]]:
         """The chunks of one segment, numbered after every chunk so far."""
-        if self.strategy == "topic":
+        if self._layout is not None:
+            chunks = []
+            if blocks is not None:
+                chunks = self._layout.feed(blocks, page_number or 1, self.next_index)
+            else:
+                pages = (
+                    ChunkerService.layout_pages(text)
+                    if page_number is None else ((page_number, text),)
+                )
+                for page, page_text in pages:
+                    chunks.extend(self._layout.feed(text_blocks(page_text), page, self.next_index + len(chunks)))
+        elif self.strategy == "topic":
             pages = (
                 enumerate((part for part in ChunkerService._page_pattern.split(text) if part.strip()), 1)
                 if page_number is None

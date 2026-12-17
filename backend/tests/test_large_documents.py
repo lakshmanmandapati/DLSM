@@ -388,7 +388,8 @@ class TestResume:
         failed = await db.get(document_id)
         assert "INGESTION_MAX_CHUNKS" in failed.error_message
 
-    async def test_a_pdf_is_ingested_page_by_page_with_citations(self, db, tmp_path):
+    async def test_a_pdf_is_ingested_page_by_page_with_citations(self, db, tmp_path, monkeypatch):
+        monkeypatch.setattr(settings, "DEFAULT_CHUNK_STRATEGY", "layout_recursive")
         content = open(_pdf(tmp_path / "doc.pdf", 25), "rb").read()
         document_id = await db.document(content, extension="pdf")
         assert await async_process_document(str(document_id)) == "completed"
@@ -400,6 +401,12 @@ class TestResume:
         assert sorted(set(pages)) == list(range(1, 26))
         done = await db.get(document_id)
         assert done.meta_data["page_count"] == 25
+        assert done.meta_data["chunk_strategy"] == "layout_recursive"
+        async with db.factory() as session:
+            metadata = (await session.execute(
+                select(Chunk.meta_data).where(Chunk.document_id == document_id)
+            )).scalars().all()
+        assert all(item["token_count"] <= 60 and item["block_types"] for item in metadata)
 
 
 class TestRecoveryOfPausedDocuments:

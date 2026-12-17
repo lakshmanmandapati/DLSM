@@ -199,7 +199,7 @@ class TestAccepted:
 
     async def test_inline_mode_processes_it_end_to_end(self, env, monkeypatch):
         monkeypatch.setattr(settings, "INGESTION_MODE", "inline")
-        await env.upload(("policy.txt", TEXT))
+        await env.upload(("policy.txt", TEXT), options={"chunk_strategy": "layout_recursive"})
         await ingestion.wait_for_inline_jobs()
 
         listed = await env.client.get(
@@ -207,6 +207,7 @@ class TestAccepted:
         )
         document = listed.json()[0]
         assert document["status"] == "completed", document
+        assert document["meta_data"]["chunk_strategy"] == "layout_recursive"
         if env.backend == "postgres":
             assert document["attempts"] == 1
 

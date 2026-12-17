@@ -187,7 +187,7 @@ class Settings(BaseSettings):
 
     QUERY_REWRITE_ENABLED: bool = True
 
-    DEFAULT_CHUNK_STRATEGY: Literal["topic", "fixed_size", "sentence", "markdown"] = "topic"
+    DEFAULT_CHUNK_STRATEGY: Literal["layout_recursive", "topic", "fixed_size", "sentence", "markdown"] = "layout_recursive"
 
     DEFAULT_CHUNK_SIZE: int = 500
 

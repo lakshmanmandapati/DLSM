@@ -84,6 +84,8 @@ uv run --locked celery -A app.core.celery_app worker --pool=solo -Q celery
 
 For a small local setup without Redis or a worker, set `INGESTION_MODE=inline` in `backend/.env`. Inline mode processes queued documents in the API process.
 
+New uploads default to `DEFAULT_CHUNK_STRATEGY=layout_recursive`, with a 500-token limit and up to 50 tokens of overlap within sections. The splitter uses document headings, paragraphs, lists and detected tables where available, retaining page references and section metadata. Files that contain only extracted text use recursive text splitting. Existing documents retain their stored chunks until reindexed. The upload and reindex forms also support the earlier strategies.
+
 ### Enable repository topic analysis
 
 Topic analysis is off by default. Set `INFORMATION_PROFILING_ENABLED=true` and configure the Groq model to allow indexed passages to be sent to it for analysis. Documents become searchable as soon as their embeddings are ready. A separate job builds the topic inventory. With Celery, run a second worker for that queue:

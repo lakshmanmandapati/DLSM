@@ -272,7 +272,7 @@ class ChunkContextOut(BaseModel):
     content: str
 
 
-ChunkStrategy = Literal["topic", "fixed_size", "sentence", "markdown"]
+ChunkStrategy = Literal["layout_recursive", "topic", "fixed_size", "sentence", "markdown"]
 
 
 class DocumentReindex(BaseModel):

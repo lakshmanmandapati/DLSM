@@ -161,7 +161,9 @@ class _ExtractionJob:
         if not verdict.clean:
             raise MalwareDetected(verdict.signature or "unknown")
         progress["malware_scan"] = verdict.scanner
-        self._segments = DocumentExtractor.iter_segments(local_path, self.file_type, self.info)
+        self._segments = DocumentExtractor.iter_segments(
+            local_path, self.file_type, self.info, layout_aware=self.chunker.strategy == "layout_recursive"
+        )
         return verdict
 
     def next_batch(self, max_segments: int) -> tuple:
@@ -181,7 +183,7 @@ class _ExtractionJob:
                 piece = text[: 5000 - self._sample_len]
                 self._sample.append(piece)
                 self._sample_len += len(piece)
-            chunks.extend(self.chunker.feed(text, segment.page_number, segment.meta))
+            chunks.extend(self.chunker.feed(text, segment.page_number, segment.meta, segment.blocks))
             if self.chunker.next_index > settings.INGESTION_MAX_CHUNKS:
                 raise DocumentTooLarge(
                     f"This document produces more than {settings.INGESTION_MAX_CHUNKS:,} chunks "
@@ -211,7 +213,8 @@ async def _run_on(executor, function, *args):
 
 def _chunking_signature(strategy: str, size: int, overlap: int) -> dict:
     """What the stored chunks were made with. A resumed run reuses them only if"""
-    return {"strategy": strategy, "size": size, "overlap": overlap, "version": 4}
+    return {"strategy": strategy, "size": size, "overlap": overlap,
+            "version": 5 if strategy == "layout_recursive" else 4}
 
 
 def _embed_texts(texts: list, listener) -> list:
@@ -265,9 +268,11 @@ async def async_process_document(
 
         try:
             metadata = dict(document.meta_data or {})
-            chunk_strategy = metadata.get("chunk_strategy") or settings.DEFAULT_CHUNK_STRATEGY
-            chunk_size = int(metadata.get("chunk_size") or settings.DEFAULT_CHUNK_SIZE)
-            overlap = metadata.get("chunk_overlap")
+            previous_chunking = metadata.get("chunking") or {}
+            chunk_strategy = (metadata.get("chunk_strategy") or previous_chunking.get("strategy")
+                              or settings.DEFAULT_CHUNK_STRATEGY)
+            chunk_size = int(metadata.get("chunk_size") or previous_chunking.get("size") or settings.DEFAULT_CHUNK_SIZE)
+            overlap = metadata.get("chunk_overlap", previous_chunking.get("overlap"))
             chunk_overlap = int(settings.DEFAULT_CHUNK_OVERLAP if overlap is None else overlap)
             signature = _chunking_signature(chunk_strategy, chunk_size, chunk_overlap)
             model_name = EmbeddingService.current_model_name()

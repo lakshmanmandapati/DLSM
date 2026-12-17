@@ -81,7 +81,7 @@ export interface DocumentRecord {
   updated_at: string
 }
 
-export type ChunkStrategy = 'topic' | 'fixed_size' | 'sentence' | 'markdown'
+export type ChunkStrategy = 'layout_recursive' | 'topic' | 'fixed_size' | 'sentence' | 'markdown'
 export interface ChunkOptions {
   chunk_strategy?: ChunkStrategy
   chunk_size?: number

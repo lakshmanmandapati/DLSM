@@ -5,6 +5,7 @@ import os
 import tempfile
 import uuid
 import zipfile
+from collections import Counter
 from email import message_from_bytes
 from email.policy import default as default_email_policy
 from typing import Any, Dict, Iterator, Optional
@@ -18,6 +19,7 @@ from pptx import Presentation
 
 from app.core.config import settings
 from app.services.ocr import OCRService
+from app.services.layout import LayoutBlock, docx_blocks, html_blocks, pdf_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -67,13 +69,15 @@ class DocumentTooLarge(ValueError):
 class Segment:
     """One piece of a document, produced while the file is still being read."""
 
-    __slots__ = ("page_number", "text", "ocr", "meta")
+    __slots__ = ("page_number", "text", "ocr", "meta", "blocks")
 
-    def __init__(self, page_number: Optional[int], text: str, ocr: bool = False, meta: Optional[dict] = None):
+    def __init__(self, page_number: Optional[int], text: str, ocr: bool = False, meta: Optional[dict] = None,
+                 blocks: list[LayoutBlock] | None = None):
         self.page_number = page_number
         self.text = text
         self.ocr = ocr
         self.meta = meta or {}
+        self.blocks = blocks
 
 
 class ExtractionResult:
@@ -142,14 +146,15 @@ class DocumentExtractor:
     _TEXT_SEGMENT_BYTES = 256 * 1024
 
     @classmethod
-    def iter_segments(cls, file_path: str, file_type: str, info: Dict[str, Any]) -> Iterator[Segment]:
+    def iter_segments(cls, file_path: str, file_type: str, info: Dict[str, Any],
+                      *, layout_aware: bool = False) -> Iterator[Segment]:
         """Yield the document a Segment at a time."""
         file_type = file_type.lower()
         if file_type in OFFICE_ZIP_EXTENSIONS:
             cls._check_office_container(file_path)
 
         if file_type == "pdf":
-            yield from cls._iter_pdf(file_path, info)
+            yield from cls._iter_pdf(file_path, info, layout_aware=layout_aware)
         elif file_type in IMAGE_EXTENSIONS:
             yield from cls._iter_image(file_path, file_type, info)
         elif file_type == "csv":
@@ -158,6 +163,19 @@ class DocumentExtractor:
             yield from cls._iter_xlsx(file_path, info)
         elif file_type in ("txt", "md", "markdown"):
             yield from cls._iter_text(file_path, info)
+        elif layout_aware and file_type == "docx":
+            document = DocxDocument(file_path)
+            blocks = list(docx_blocks(document))
+            info.update(paragraph_count=len(document.paragraphs), table_count=len(document.tables))
+            yield Segment(1, "\n\n".join(block.text for block in blocks), blocks=blocks)
+        elif layout_aware and file_type == "pptx":
+            yield from cls._iter_layout_slides(file_path, info)
+        elif layout_aware and file_type in ("html", "htm"):
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as handle:
+                soup = BeautifulSoup(handle.read(), "html.parser")
+            blocks = html_blocks(soup)
+            info["title"] = soup.title.string if soup.title else ""
+            yield Segment(1, "\n\n".join(block.text for block in blocks), blocks=blocks)
         else:
             result = cls.extract(file_path, file_type)
             info.update(result.metadata)
@@ -180,7 +198,7 @@ class DocumentExtractor:
             return 0.0
 
     @classmethod
-    def _iter_pdf(cls, file_path: str, info: Dict[str, Any]) -> Iterator[Segment]:
+    def _iter_pdf(cls, file_path: str, info: Dict[str, Any], *, layout_aware: bool = False) -> Iterator[Segment]:
         """Yield each page's text, OCR'ing the pages that need it."""
         from app.services import vision
 
@@ -209,11 +227,24 @@ class DocumentExtractor:
             for index in range(page_count):
                 page = document.load_page(index)
                 text = page.get_text()
+                blocks = None
+                if layout_aware and text.strip():
+                    try:
+                        blocks = pdf_blocks(page)
+                        # Fall back if the layout representation missed native text.
+                        native = Counter(char for char in text if not char.isspace())
+                        structured = Counter(char for block in blocks for char in block.text if not char.isspace())
+                        if native - structured:
+                            blocks = None
+                    except Exception:
+                        logger.warning("PDF layout extraction failed on page %s; using text.", index + 1)
                 used_ocr = False
                 if len(text.strip()) < settings.OCR_CHAR_THRESHOLD_PER_PAGE:
                     if page.get_images() or page.get_cdrawings() or cls._image_coverage(page) > 0:
                         ocr_text = OCRService.ocr_page(page)
                         text = f"{text.strip()}\n{ocr_text}".strip()
+                        if blocks is not None and ocr_text.strip():
+                            blocks.append(LayoutBlock(ocr_text, "ocr"))
                         used_ocr = True
                         ocr_pages += 1
                     elif not text.strip():
@@ -221,13 +252,16 @@ class DocumentExtractor:
                 if captions_left > 0 and cls._image_coverage(page) >= settings.VISION_MIN_IMAGE_COVERAGE:
                     caption = vision.caption_image(OCRService.render_page(page))
                     if caption:
-                        text += vision.caption_block(caption)
+                        description = vision.caption_block(caption)
+                        text += description
+                        if blocks is not None:
+                            blocks.append(LayoutBlock(description, "caption"))
                         captions += 1
                     captions_left -= 1
                 del page
                 if index % 25 == 24:
                     pymupdf.TOOLS.store_shrink(100)
-                yield Segment(index + 1, text, ocr=used_ocr)
+                yield Segment(index + 1, text, ocr=used_ocr, blocks=blocks)
 
             if ocr_pages:
                 info.update(
@@ -269,7 +303,13 @@ class DocumentExtractor:
         if header is not None and first_row > 1:
             lines.append(header)
         lines.extend(rows)
-        return Segment(1, "\n".join(lines), meta={**meta, "rows": f"{first_row}-{last_row}"})
+        # Both representations carry the same row data. Legacy strategies still
+        # consume the original text while the layout splitter sees whole rows.
+        table_rows = rows[1:] if first_row == 1 and header is not None else rows
+        block = LayoutBlock.table(table_rows, header=header,
+                                  first_row=first_row + (len(rows) - len(table_rows)),
+                                  title=lines[0] if title else "")
+        return Segment(1, "\n".join(lines), meta={**meta, "rows": f"{first_row}-{last_row}"}, blocks=[block])
 
     @classmethod
     def _iter_csv(cls, file_path: str, info: Dict[str, Any]) -> Iterator[Segment]:
@@ -348,6 +388,37 @@ class DocumentExtractor:
                     yield Segment(1, "".join(buffer))
         except Exception as exc:
             yield Segment(1, f"Text extraction failed: {exc}")
+
+    @classmethod
+    def _iter_layout_slides(cls, file_path: str, info: Dict[str, Any]) -> Iterator[Segment]:
+        presentation = Presentation(file_path)
+        info["slide_count"] = len(presentation.slides)
+
+        def shapes_in_order(shapes):
+            for shape in sorted(shapes, key=lambda item: (item.top, item.left)):
+                if hasattr(shape, "shapes"):
+                    yield from shapes_in_order(shape.shapes)
+                else:
+                    yield shape
+
+        for index, slide in enumerate(presentation.slides, 1):
+            blocks = [LayoutBlock(f"Slide {index}", "heading")]
+            title = slide.shapes.title
+            if title is not None and title.text.strip():
+                blocks.append(LayoutBlock(title.text, "heading", 2))
+            for shape in shapes_in_order(slide.shapes):
+                if title is not None and shape.shape_id == title.shape_id:
+                    continue
+                if shape.has_table:
+                    rows = [" | ".join(cell.text for cell in row.cells) for row in shape.table.rows]
+                    if rows:
+                        blocks.append(LayoutBlock.table(rows[1:], header=rows[0], first_row=2))
+                elif hasattr(shape, "text_frame"):
+                    for paragraph in shape.text_frame.paragraphs:
+                        if paragraph.text.strip():
+                            blocks.append(LayoutBlock(paragraph.text, "list" if paragraph.level else "paragraph"))
+            text = "\n\n".join(block.text for block in blocks)
+            yield Segment(index, text, meta={"slide": index}, blocks=blocks)
 
 
     @classmethod
