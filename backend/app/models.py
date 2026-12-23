@@ -203,6 +203,25 @@ class Chunk(Base):
     )
 
 
+class ArchivedChunk(Base):
+    """A superseded passage retained for existing citation and source links."""
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    generation_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    page_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    meta_data: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_archived_chunks_document_generation_order", "document_id", "generation_id", "chunk_index"),
+    )
+
+
 class ChunkEmbedding(Base):
     """The vector representation of one chunk -- its meaning, expressed as numbers."""
 

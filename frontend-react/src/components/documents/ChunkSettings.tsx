@@ -1,11 +1,11 @@
 import type { ChunkOptions } from '../../types/document'
 
-export function ChunkSettings({ defaults }: { defaults?: ChunkOptions }) {
-  return <details className="ws-details">
+export function ChunkSettings({ defaults, expanded = false }: { defaults?: ChunkOptions; expanded?: boolean }) {
+  return <details className="ws-details" open={expanded ? true : undefined}>
     <summary>Chunking options</summary>
     <div className="workspace-fields mt-3">
       <label className="ws-field">Strategy
-        <select name="chunk_strategy" defaultValue={defaults?.chunk_strategy ?? 'layout_recursive'}>
+        <select name="chunk_strategy" defaultValue={defaults?.chunk_strategy ?? ''}>
           <option value="">{defaults ? 'Keep current strategy' : 'Use server default'}</option>
           <option value="layout_recursive">Layout-aware recursive</option>
           <option value="topic">Topic-aware sections</option>

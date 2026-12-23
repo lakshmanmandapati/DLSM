@@ -253,7 +253,8 @@ def _png() -> bytes:
 
 
 class TestVision:
-    def test_off_by_default_and_costs_nothing(self):
+    def test_off_by_default_and_costs_nothing(self, monkeypatch):
+        monkeypatch.setattr(settings, "VISION_PROVIDER", "off")
         assert settings.VISION_PROVIDER == "off"
         assert vision.caption_image(_png()) is None
         assert vision.caption_block(None) == ""
@@ -261,6 +262,7 @@ class TestVision:
     def test_groq_caption(self, monkeypatch):
         monkeypatch.setattr(settings, "VISION_PROVIDER", "groq")
         monkeypatch.setattr(settings, "GROQ_API_KEY", "k")
+        monkeypatch.setattr(settings, "VISION_API_KEY", "")
         seen = []
 
         def handler(request):
@@ -277,9 +279,67 @@ class TestVision:
     def test_a_failure_never_breaks_the_document(self, monkeypatch):
         monkeypatch.setattr(settings, "VISION_PROVIDER", "gemini")
         monkeypatch.setattr(settings, "GEMINI_API_KEY", "k")
+        monkeypatch.setattr(settings, "VISION_API_KEY", "")
+        monkeypatch.setattr(vision.time, "sleep", lambda _: None)
         monkeypatch.setattr(vision, "_transport", httpx.MockTransport(lambda r: httpx.Response(500)))
         monkeypatch.setattr(vision, "vision_pacer", RatePacer())
         assert vision.caption_image(_png()) is None
+
+    def test_gemini_retry_small_image_and_vector_caption_reach_chunks(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(settings, "VISION_PROVIDER", "gemini")
+        monkeypatch.setattr(settings, "VISION_SCOPE", "legacy")
+        monkeypatch.setattr(settings, "VISION_MODEL", "gemini-3.8-flash")
+        monkeypatch.setattr(settings, "VISION_API_KEY", "test-key")
+        monkeypatch.setattr(settings, "VISION_MAX_IMAGES_PER_DOCUMENT", 2)
+        monkeypatch.setattr(settings, "OCR_CHAR_THRESHOLD_PER_PAGE", 0)
+        monkeypatch.setattr(vision.time, "sleep", lambda _: None)
+        monkeypatch.setattr(vision, "vision_pacer", RatePacer())
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [
+                {"thought": True, "text": "private reasoning"},
+                {"text": "A chart showing 24 crates."},
+            ]}}]})
+
+        monkeypatch.setattr(vision, "_transport", httpx.MockTransport(handler))
+        path = str(tmp_path / "visuals.pdf")
+        with pymupdf.open() as pdf:
+            page = pdf.new_page()
+            page.insert_text((40, 40), "Native text " * 18)
+            page.insert_image(pymupdf.Rect(90, 100, 130, 130), stream=_png())
+            page = pdf.new_page()
+            page.draw_rect(pymupdf.Rect(100, 100, 200, 200), color=(0, 0, 0))
+            page = pdf.new_page()
+            page.insert_image(pymupdf.Rect(90, 100, 130, 130), stream=_png())
+            pdf.save(path)
+
+        info = {}
+        segments = list(DocumentExtractor.iter_segments(path, "pdf", info, layout_aware=True))
+        chunker = StreamingChunker("layout_recursive", 500, 50)
+        chunks = [chunk for segment in segments for chunk in chunker.feed(
+            segment.text, segment.page_number, segment.meta, segment.blocks)]
+        assert [chunk["page_number"] for chunk in chunks if "[Image description]" in chunk["content"]] == [1, 2]
+        assert all("private reasoning" not in chunk["content"] for chunk in chunks)
+        assert info["vision_captions"] == 2
+        assert info["vision"]["status"] == "partial"
+        assert info["vision"]["pages"][0]["attempts"] == 2
+        assert info["vision"]["skipped"] == 1
+        assert len(requests) == 3
+        assert requests[0]["contents"][0]["parts"][1]["inlineData"]["mimeType"] == "image/jpeg"
+
+    def test_permanent_failure_is_not_retried(self, monkeypatch):
+        monkeypatch.setattr(settings, "VISION_PROVIDER", "gemini")
+        monkeypatch.setattr(settings, "VISION_API_KEY", "test-key")
+        monkeypatch.setattr(vision, "vision_pacer", RatePacer())
+        monkeypatch.setattr(vision, "_transport", httpx.MockTransport(lambda r: httpx.Response(403)))
+        result = vision.describe_image(_png())
+        assert result.error == "HTTP 403"
+        assert result.attempts == 1
+        assert result.caption is None
 
     def test_no_key_means_no_caption(self, monkeypatch):
         monkeypatch.setattr(settings, "VISION_PROVIDER", "groq")

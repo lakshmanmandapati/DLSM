@@ -1,6 +1,9 @@
 """OCR stands for Optical Character Recognition."""
 import io
+import csv
 import logging
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import Tuple
 
 import pymupdf
@@ -11,6 +14,12 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 SAFE_IMAGE_FORMATS = ("PNG", "JPEG", "TIFF", "BMP", "GIF")
+
+
+@dataclass(frozen=True)
+class OCRResult:
+    text: str
+    word_boxes: tuple[tuple[float, float, float, float], ...] = ()
 
 
 def _open_image(image_bytes: bytes) -> Image.Image:
@@ -64,6 +73,33 @@ class OCRService:
         """OCR ONE PyMuPDF page. The page-by-page extractor calls this, so a"""
         return cls.ocr_image(cls.render_page(page))
 
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _math_model(model_name: str, device: str):
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=False)
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_name, trust_remote_code=False, use_safetensors=True).to(device).eval()
+        # This checkpoint sets max_length=1537 in its generation config. The
+        # math OCR call below uses max_new_tokens, which takes precedence; reset
+        # the stale total-length limit to Transformers' default to avoid a
+        # misleading warning while preserving the 512-token output cap.
+        model.generation_config.max_length = 20
+        return processor, model
+
+    @classmethod
+    def ocr_math_region(cls, image_bytes: bytes) -> str:
+        """Transcribe a detected equation crop locally into LaTeX."""
+        import torch
+
+        processor, model = cls._math_model(settings.MATH_OCR_MODEL, settings.LAYOUT_DEVICE)
+        with _open_image(image_bytes) as source, source.convert("RGB") as image:
+            inputs = processor(images=image, return_tensors="pt").to(settings.LAYOUT_DEVICE)
+            with torch.inference_mode():
+                output = model.generate(**inputs, max_new_tokens=512)
+        return processor.post_process(output)[0].strip()
+
 
     @classmethod
     def ocr_image(cls, image_bytes: bytes) -> str:
@@ -81,6 +117,30 @@ class OCRService:
         else:
             logger.warning(f"Unknown provider '{provider}'. Falling back to mock OCR.")
             return cls._ocr_mock(image_bytes)
+
+    @classmethod
+    def ocr_image_with_layout(cls, image_bytes: bytes) -> OCRResult:
+        """Return the usual OCR text and normalized word boxes in one Tesseract run."""
+        if settings.OCR_PROVIDER != "tesseract":
+            return OCRResult(cls.ocr_image(image_bytes))
+
+        try:
+            import pytesseract
+
+            if settings.TESSERACT_CMD != "tesseract":
+                pytesseract.pytesseract.tesseract_cmd = settings.TESSERACT_CMD
+            with _open_image(image_bytes) as image:
+                text, tsv = pytesseract.run_and_get_multiple_output(image, extensions=["txt", "tsv"])
+                width, height = image.size
+            boxes = []
+            for row in csv.DictReader(io.StringIO(tsv), delimiter="\t"):
+                if row.get("text", "").strip() and row.get("level") == "5":
+                    x, y, w, h = (int(row[field]) for field in ("left", "top", "width", "height"))
+                    boxes.append((x / width, y / height, (x + w) / width, (y + h) / height))
+            return OCRResult(text, tuple(boxes))
+        except Exception as exc:
+            logger.warning("OCR layout output unavailable (%s); using ordinary OCR.", type(exc).__name__)
+            return OCRResult(cls.ocr_image(image_bytes))
 
 
     @classmethod

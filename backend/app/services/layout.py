@@ -85,6 +85,40 @@ def text_blocks(text: str) -> list[LayoutBlock]:
     return blocks
 
 
+def ocr_line_blocks(text: str) -> list[LayoutBlock]:
+    """Keep recognized numbered table rows with their wrapped description lines."""
+    blocks = []
+    row_lines = []
+    row_number = None
+
+    def flush_row():
+        if row_lines:
+            blocks.append(LayoutBlock("\n".join(row_lines), "ocr_row"))
+            row_lines.clear()
+
+    for line in (text or "").splitlines():
+        # OCR normally separates table columns with pipes, tabs or wide gaps.
+        start = re.match(r"^\s*\|?\s*(\d+)\s*\||^\s*(\d+)(?:\t+| {2,})\S", line)
+        if start:
+            flush_row()
+            row_number = start.group(1) or start.group(2)
+            row_lines.append(line)
+        elif row_lines and line.strip() and (
+            line[:1].isspace()
+            or re.match(rf"^\s*{row_number}\s+\S", line)
+            or re.match(r"^\s*\|\s*\|", line)
+            or (line.rstrip().endswith("|") and not re.match(r"^\s*\d+\s+", line))
+        ):
+            row_lines.append(line)
+        else:
+            flush_row()
+            row_number = None
+            if line.strip():
+                blocks.append(LayoutBlock(line, "ocr"))
+    flush_row()
+    return blocks
+
+
 def _reading_order(blocks: list[LayoutBlock], width: float) -> list[LayoutBlock]:
     """Read separated left and right columns in order, within full-width bands."""
     ordered = sorted(blocks, key=lambda block: (block.bbox[1], block.bbox[0]))

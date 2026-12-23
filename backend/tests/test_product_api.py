@@ -1,14 +1,13 @@
-import asyncio
 import datetime
 import hashlib
+import io
 import json
 import uuid
+import zipfile
 
 import numpy as np
-import pymupdf
 import pytest
 import pytest_asyncio
-from celery.exceptions import SoftTimeLimitExceeded
 from fastapi import Depends
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, func, select
@@ -20,17 +19,15 @@ from app.core.config import settings
 from app.main import app
 from app.models import AuditLog
 from app.models import ChatMessage, ChatSession, Feedback
-from app.models import Chunk, ChunkEmbedding
+from app.models import ArchivedChunk, Chunk, ChunkEmbedding
 from app.models import Document
 from app.models import Organization
 from app.models import User
 from app.services import embedding_map
-from app.services import document_information
 from app.services import storage as storage_module
 from app.services.embedding import EmbeddingService
 from app.services.retrieval import RetrievalService
 from app.tasks import ingestion
-from app.services.topics import INFORMATION_JOB_KEY, INFORMATION_PROFILE_KEY
 from tests.conftest import database_available
 from tests.sqlite_harness import make_sqlite_factory
 
@@ -248,150 +245,6 @@ class Env:
         return events
 
 
-class TestRepositoryInformation:
-    def test_same_topic_retains_multiple_passages_on_one_page(self):
-        first_id, second_id = uuid.uuid4(), uuid.uuid4()
-        topic, = document_information._collapse_labels([
-            document_information._Topic("Payment rules", "Domestic terms are thirty days.", {0}),
-            document_information._Topic("Payment rules", "International sales incur a fee.", {1}),
-        ])
-        result = document_information._topic_entry(topic, {
-            0: document_information._Source(first_id, 1),
-            1: document_information._Source(second_id, 1),
-        })
-        assert result["summary"] == "Domestic terms are thirty days. International sales incur a fee."
-        assert [source["chunk_id"] for source in result["sources"]] == [str(first_id), str(second_id)]
-
-    async def test_same_topic_retains_the_details_and_sources_of_both_files(self, env):
-        files = (
-            ("payment-terms.txt", b"Net thirty for domestic purchases", "Domestic purchases are due in thirty days."),
-            ("payment-fees.txt", b"A fee applies to international sales", "International sales incur a fee."),
-        )
-        sources = set()
-        for filename, content, summary in files:
-            document = await env.upload(filename, content)
-            chunk_id, = await env.add_chunks(document["id"], 1)
-            sources.add((document["id"], chunk_id))
-            await env.set_document(document["id"], status="completed", meta_data={INFORMATION_PROFILE_KEY: {
-                "version": 2, "status": "complete", "topics": [{
-                    "label": "Payments", "summary": summary, "sources": [{"chunk_id": chunk_id, "page_number": 1}],
-                }],
-            }})
-
-        path = f"{API}/documents_repositories/{env.documents_repository_id}/information"
-        response = await env.client.get(path, headers=env.headers)
-        assert response.status_code == 200, response.text
-        topic, = response.json()["topics"]
-        assert topic["document_count"] == 2
-        assert all(summary in topic["summary"] for _, _, summary in files)
-        assert {(source["document_id"], source["chunk_id"]) for source in topic["sources"]} == sources
-
-    async def test_upload_is_searchable_while_opted_in_topic_analysis_runs(self, env, monkeypatch):
-        monkeypatch.setattr(settings, "LLM_PROVIDER", "groq")
-        monkeypatch.setattr(settings, "GROQ_API_KEY", "fake-key")
-        monkeypatch.setattr(settings, "INFORMATION_PROFILING_ENABLED", True)
-        submitted = []
-        monkeypatch.setattr(ingestion, "dispatch_information", lambda doc, job: submitted.append((doc, job)))
-
-        with pymupdf.open() as pdf:
-            pdf.new_page().insert_text((72, 72), "Payment terms require settlement within thirty days.")
-            pdf.new_page()
-            pdf.new_page().insert_text((72, 72), "Purchase orders require a written approval.")
-            uploaded = await env.upload("rules.pdf", pdf.tobytes())
-        doc_id = uploaded["id"]
-        assert await ingestion.async_process_document(doc_id) == "completed"
-        assert len(submitted) == 1 and submitted[0][0] == doc_id
-
-        analyzing, release = asyncio.Event(), asyncio.Event()
-
-        async def propose(prompt, body, allowed):
-            assert "Payment terms" in body and "Purchase orders" in body
-            analyzing.set()
-            await release.wait()
-            return [document_information._Topic("Business rules", "Payment and approval rules.", allowed)]
-
-        monkeypatch.setattr(document_information, "_propose", propose)
-        task = asyncio.create_task(ingestion.process_information(*submitted[0]))
-        try:
-            await asyncio.wait_for(analyzing.wait(), timeout=5)
-            response = await env.client.get(f"{API}/documents/{doc_id}", headers=env.headers)
-            assert response.json()["status"] == "completed"
-            assert response.json()["meta_data"][INFORMATION_JOB_KEY]["state"] == "running"
-            assert "checkpoint" not in response.json()["meta_data"][INFORMATION_JOB_KEY]
-            if env.factory.kw["bind"].dialect.name == "postgresql":
-                def embedding_down(_query):
-                    raise ConnectionError("provider offline")
-
-                monkeypatch.setattr(EmbeddingService, "get_embedding", embedding_down)
-                search = await env.client.post(f"{API}/search/", headers=env.headers, json={
-                    "query": "settlement", "documents_repository_id": env.documents_repository_id,
-                })
-                assert search.status_code == 200, search.text
-                assert search.json()["results"][0]["match_type"] == "keyword"
-                with monkeypatch.context() as mock_answer:
-                    mock_answer.setattr(settings, "LLM_PROVIDER", "mock")
-                    session = await env.new_session()
-                    reply = await env.client.post(f"{API}/chat/sessions/{session}/messages",
-                        headers=env.headers, json={"message": "settlement", "mode": "rag"})
-                    assert reply.status_code == 200, reply.text
-                    assert reply.json()["citations"][0]["document_id"] == doc_id
-                    events = await env.stream(session, {"message": "settlement", "mode": "rag"})
-                    assert [body for kind, body in events if kind == "done"][-1]["citations"][0]["document_id"] == doc_id
-        finally:
-            release.set()
-            await task
-
-        path = f"{API}/documents_repositories/{env.documents_repository_id}"
-        detail = await env.client.get(path, headers=env.headers)
-        assert "information" not in detail.json()
-        inventory = await env.client.get(path + "/information?limit=1", headers=env.headers)
-        result = inventory.json()
-        assert inventory.status_code == 200, inventory.text
-        assert result["profiled_count"] == 1 and result["partial_count"] == 0
-        assert (result["pages_reviewed"], result["blank_pdf_pages"], result["total_pdf_pages"]) == (2, 1, 3)
-        assert result["topics"][0]["document_id"] == doc_id
-        assert (await env.client.get(path + "/information?offset=1", headers=env.headers)).json()["topics"] == []
-
-    async def test_profile_retry_resumes_without_reindexing(self, env, monkeypatch):
-        uploaded = await env.upload("retry.txt")
-        doc_id = uploaded["id"]
-        assert await ingestion.async_process_document(doc_id) == "completed"
-        monkeypatch.setattr(settings, "LLM_PROVIDER", "groq")
-        monkeypatch.setattr(settings, "GROQ_API_KEY", "fake-key")
-        submitted = []
-        monkeypatch.setattr(ingestion, "dispatch_information", lambda doc, job: submitted.append((doc, job)))
-        endpoint = f"{API}/documents/{doc_id}/information"
-        monkeypatch.setattr(settings, "INFORMATION_PROFILING_ENABLED", False)
-        assert (await env.client.post(endpoint, headers=env.headers)).status_code == 409
-        assert submitted == []
-        monkeypatch.setattr(settings, "INFORMATION_PROFILING_ENABLED", True)
-        assert (await env.client.post(endpoint, headers=env.headers)).status_code == 202
-
-        async def interrupted(_db, _document, count, _pages, *, checkpoint, on_checkpoint, **kwargs):
-            assert checkpoint is None
-            assert count > 0
-            await on_checkpoint({"reviewed": [0], "topics": []})
-            raise SoftTimeLimitExceeded
-
-        monkeypatch.setattr(ingestion, "profile_document", interrupted)
-        await ingestion.process_information(*submitted[0])
-
-        async def resumed(_db, _document, count, _pages, *, checkpoint, **kwargs):
-            assert checkpoint == {"reviewed": [0], "topics": []}
-            return {"version": 2, "status": "complete", "chunks_reviewed": count, "topics": []}
-
-        async with env.factory() as db:
-            original_ids = set((await db.scalars(select(Chunk.id).where(Chunk.document_id == uuid.UUID(doc_id)))).all())
-        monkeypatch.setattr(ingestion, "profile_document", resumed)
-        await ingestion.process_information(*submitted[0])
-        async with env.factory() as db:
-            document = await db.get(Document, uuid.UUID(doc_id))
-            assert document.status == "completed"
-            assert document.meta_data[INFORMATION_PROFILE_KEY]["status"] == "complete"
-            remaining_ids = set((await db.scalars(select(Chunk.id).where(Chunk.document_id == uuid.UUID(doc_id)))).all())
-        assert original_ids == remaining_ids
-
-
 class TestDocumentsRepositories:
     async def test_get_one_with_counts(self, env):
         first = await env.upload("a.txt")
@@ -497,6 +350,48 @@ class TestDocuments:
         assert body["meta_data"]["chunk_size"] == 300
         assert env.queued == [document["id"]]
         assert "document.reindex" in await env.audit_actions()
+
+    async def test_corrupt_workbook_fails_without_indexing_error_text(self, env):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("[Content_Types].xml", "not xml")
+            archive.writestr("xl/workbook.xml", "invalid workbook")
+        document = await env.upload(name="broken.xlsx", data=data.getvalue())
+        document_id = uuid.UUID(document["id"])
+
+        assert await ingestion.async_process_document(str(document_id)) == "failed"
+        response = await env.client.get(f"{API}/documents/{document_id}", headers=env.headers)
+        assert response.json()["status"] == "failed"
+        assert "Excel extraction failed" in response.json()["error_message"]
+        assert await env.count(Chunk, Chunk.document_id == document_id) == 0
+
+    async def test_old_citations_resolve_exact_context_after_reindex(self, env):
+        document = await env.upload()
+        document_id = uuid.UUID(document["id"])
+        url = f"{API}/documents/{document_id}"
+        assert await ingestion.async_process_document(str(document_id)) == "completed"
+        original = (await env.client.get(f"{url}/chunks", headers=env.headers, params={"window": 5})).json()
+        around = original[0]["id"]
+        original_context = (await env.client.get(
+            f"{url}/chunks", headers=env.headers, params={"around": around, "window": 5},
+        )).json()
+
+        for size in (100, 200):
+            response = await env.client.post(f"{url}/reindex", headers=env.headers, json={"chunk_size": size, "chunk_overlap": 0})
+            assert response.status_code == 202
+            assert await ingestion.async_process_document(str(document_id)) == "completed"
+
+        response = await env.client.get(f"{url}/chunks", headers=env.headers, params={"around": around, "window": 5})
+        assert response.status_code == 200
+        assert response.json() == [{**chunk, "archived": True} for chunk in original_context]
+        current = (await env.client.get(f"{url}/chunks", headers=env.headers)).json()
+        assert current and all(not chunk["archived"] for chunk in current)
+        assert around not in {chunk["id"] for chunk in current}
+        assert await env.count(ChunkEmbedding, ChunkEmbedding.chunk_id == uuid.UUID(around)) == 0
+        other = await env.foreign_account()
+        assert (await env.client.get(f"{url}/chunks", headers=other, params={"around": around})).status_code == 404
+        assert (await env.client.delete(url, headers=env.headers)).status_code == 204
+        assert await env.count(ArchivedChunk, ArchivedChunk.document_id == document_id) == 0
 
     async def test_reindex_refuses_a_busy_document(self, env):
         document = await env.upload()  # still "pending"
@@ -713,6 +608,57 @@ class TestStreaming:
         saved = messages[1]
         assert saved["mode"] == "agent" and saved["model"] == "agent-test"
         assert [s["tool"] for s in saved["steps"]] == ["list_documents", "search_documents"]
+
+    async def test_agent_reads_scoped_passages_and_streams_the_checked_answer(self, env, monkeypatch):
+        from functools import partial
+
+        from app.services.agent import run_agent
+
+        messages = pytest.importorskip("pydantic_ai.messages")
+        models = pytest.importorskip("pydantic_ai.models.function")
+        selected = await env.upload(name="selected.txt", data=b"Selected document")
+        excluded = await env.upload(name="excluded.txt", data=b"Excluded document")
+        selected_ids = await env.add_chunks(selected["id"], 3)
+        await env.add_chunks(excluded["id"], 3)
+        await env.set_document(selected["id"], status="completed")
+        await env.set_document(excluded["id"], status="completed")
+
+        async def stream(history, _info):
+            returns = [p for m in history for p in m.parts if isinstance(p, messages.ToolReturnPart)]
+            if not returns:
+                yield {
+                    0: models.DeltaToolCall(name="list_documents", json_args="{}", tool_call_id="list"),
+                    1: models.DeltaToolCall(name="read_document_section", json_args=json.dumps({
+                        "document_id": excluded["id"], "start_chunk": 1, "count": 1,
+                    }), tool_call_id="excluded"),
+                    2: models.DeltaToolCall(name="read_document_section", json_args=json.dumps({
+                        "document_id": selected["id"], "start_chunk": 1, "count": 1,
+                    }), tool_call_id="selected"),
+                }
+                return
+            by_call = {part.tool_call_id: part.content for part in returns}
+            assert "excluded.txt" not in by_call["list"]
+            assert "No document with that id" in by_call["excluded"]
+            assert "EXCERPT [1]" in by_call["selected"]
+            yield "Chunk number "
+            yield "1 [1]."
+
+        model = models.FunctionModel(stream_function=stream)
+        monkeypatch.setattr(chat_module, "run_agent", partial(run_agent, model=model))
+        session_id = await env.new_session()
+        events = await env.stream(session_id, {
+            "message": "Read the second chunk", "mode": "agent", "document_ids": [selected["id"]],
+        })
+
+        names = [name for name, _ in events]
+        steps = [data for name, data in events if name == "step"]
+        assert [step["tool"] for step in steps] == ["list_documents", "read_document_section", "read_document_section", "check_answer"]
+        assert names.index("citations") > max(index for index, name in enumerate(names) if name == "step")
+        assert names.index("citations") < names.index("token")
+        answer = events[-1][1]["assistant_message"]
+        assert events[-1][0] == "done" and answer["content"].startswith("Chunk number 1 [1].")
+        assert "1 cited document(s)" in answer["content"]
+        assert [citation["chunk_id"] for citation in answer["citations"]] == [selected_ids[1]]
 
     async def test_a_failure_mid_stream_is_an_error_event_and_saves_nothing(self, env, monkeypatch):
         async def broken_search(**kwargs):

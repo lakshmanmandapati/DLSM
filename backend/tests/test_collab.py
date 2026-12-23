@@ -63,11 +63,57 @@ class TestConfidence:
     def test_tables_and_charts_are_not_uncited_claims(self):
         answer = (
             "Refund rates by quarter are shown below [1].\n\n"
-            "| Quarter | Rate |\n|---|---|\n| Q1 | 12 |\n\n"
+            "| Quarter | Rate |\n|---|---|\n| Q1 | 12 [1] |\n\n"
             '```chart\n{"type": "bar", "labels": ["Q1"], "series": [{"name": "r", "values": [12]}]}\n```'
         )
         verdict = confidence.assess(answer, [cite(1, 0.8)], model="m")
         assert verdict["coverage"] == 1.0
+
+    def test_unicode_citation_markers_are_counted(self):
+        verdict = confidence.assess(
+            "Description of the line item: CN.555S.070【2】",
+            [cite(2, 0.56)], model="m",
+        )
+        assert verdict["coverage"] == 1.0
+
+    def test_citations_in_markdown_table_rows_cover_the_row_claim(self):
+        answer = (
+            "| Description | HSN/SAC |\n|---|---|\n"
+            "| Jaal | 84829900 [[3](http://localhost/source)] |\n"
+            "\nThis is the sole line item listed on the invoice [3]."
+        )
+        verdict = confidence.assess(answer, [cite(3, 0.53)], model="m")
+        assert verdict["coverage"] == 1.0
+
+    def test_citation_at_end_of_multiline_bullet_covers_the_bullet(self):
+        answer = (
+            "- **Line 1** – Description: CN.555S.070\\\n"
+            "  HSN/SAC: 84829900\\\n"
+            "  Quantity: 1,000 Nos.\\\n"
+            "  Rate: 141.65 [[3](http://localhost/source)]"
+        )
+        verdict = confidence.assess(answer, [cite(3, 0.56)], model="m")
+        assert verdict["coverage"] == 1.0
+
+    @pytest.mark.parametrize("answer", [
+        "- The invoice total is $100 [1]. Payment is due on Friday.",
+        "- The invoice total is $100. [1] Payment is due on Friday.",
+        "**Payment is due on Friday.**\n\nThe invoice total is $100 [1].",
+        "**Payment is due on Friday**\n\nThe invoice total is $100 [1].",
+        "| Item | Amount |\n|---|---|\n| First | 100 [1] |\n| Second | 200 |",
+    ])
+    def test_separate_claims_require_separate_citations(self, answer):
+        verdict = confidence.assess(answer, [cite(1, 0.8)], model="m")
+        assert verdict["coverage"] == 0.5
+        assert verdict["level"] != "high"
+
+    def test_high_similarity_cannot_hide_missing_citations(self):
+        verdict = confidence.assess(
+            "- The invoice total is $100 [1, 2]. Payment is due on Friday.",
+            [cite(1, 0.98), cite(2, 0.98, "doc-2")], model="m",
+        )
+        assert verdict["coverage"] == 0.5
+        assert verdict["level"] == "medium"
 
     def test_read_sections_without_scores_are_neutral(self):
         verdict = confidence.assess("The policy covers all staff [1].", [cite(1, 0.0)], model="m")
@@ -102,7 +148,7 @@ def _streaming_model():
 
 
 class TestAgentStreaming:
-    async def test_tokens_stream_with_a_reset_and_sources_first(self, monkeypatch):
+    async def test_accepted_answer_streams_after_checks_with_sources_first(self, monkeypatch):
         pytest.importorskip("pydantic_ai")
         from app.services.retrieval import RetrievalService
 
@@ -125,10 +171,9 @@ class TestAgentStreaming:
             on_citations=lambda c: events.append(("citations", len(c))),
         )
         kinds = [k for k, _ in events]
-        assert "reset" in kinds
-        after_reset = events[kinds.index("reset") + 1:]
-        assert ("citations", 1) in after_reset, "sources are re-sent before the real answer"
-        final = "".join(v for k, v in after_reset if k == "token")
+        assert "reset" not in kinds
+        assert events[:3] == [("step", "search_documents"), ("step", "check_answer"), ("citations", 1)]
+        final = "".join(v for k, v in events if k == "token")
         assert final == result["answer"] == "Refunds take thirty days [1]."
         first_token = kinds.index("token")
         assert kinds[first_token - 1] == "citations"
@@ -157,11 +202,11 @@ class TestAgentStreaming:
         models_function = pytest.importorskip("pydantic_ai.models.function")
         messages_mod = pytest.importorskip("pydantic_ai.messages")
         model = models_function.FunctionModel(
-            lambda m, i: messages_mod.ModelResponse(parts=[messages_mod.TextPart(content="Done.")])
+            lambda m, i: messages_mod.ModelResponse(parts=[messages_mod.TextPart(content=NOT_FOUND_ANSWER)])
         )
         result = await run_agent(db=None, question="Hi", org_id=uuid.uuid4(),
                                  documents_repository_id=uuid.uuid4(), model=model)
-        assert result["answer"] == "Done."
+        assert result["answer"] == NOT_FOUND_ANSWER
 
 
 async def _answer(env, searches):

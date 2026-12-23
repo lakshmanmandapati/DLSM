@@ -226,7 +226,7 @@ Event = Tuple[str, Any]
 
 
 async def _agent_events(*, stream: bool, **agent_kwargs: Any) -> AsyncIterator[Event]:
-    """Run the agent, yielding events as they happen and, last, ("result", the"""
+    """Forward actual agent activity and accepted answer pieces, then the result."""
     if not stream:
         yield "result", await run_agent(**agent_kwargs)
         return
@@ -303,6 +303,7 @@ async def _answer_events(
     if payload.mode == "agent":
         agent_result: Dict[str, Any] = {}
         streamed: List[str] = []
+        live_citations: List[Citation] = []
         async for kind, value in _agent_events(
             stream=stream,
             db=db,
@@ -316,8 +317,8 @@ async def _answer_events(
             if kind == "step":
                 yield "step", value
             elif kind == "citations":
-                live = _citations_from(value, numbered=True)
-                yield "citations", {"citations": [c.model_dump(mode="json") for c in live]}
+                live_citations = _citations_from(value, numbered=True)
+                yield "citations", {"citations": [c.model_dump(mode="json") for c in live_citations]}
             elif kind == "token":
                 streamed.append(value)
                 yield "token", {"text": value}
@@ -329,7 +330,8 @@ async def _answer_events(
         llm_result = agent_result
         citations = _citations_from(agent_result["citations_chunks"], numbered=True)
         steps = [AgentStep(**step) for step in agent_result["steps"]]
-        yield "citations", {"citations": [c.model_dump(mode="json") for c in citations]}
+        if citations != live_citations or not streamed:
+            yield "citations", {"citations": [c.model_dump(mode="json") for c in citations]}
         if "".join(streamed).strip() != llm_result["answer"].strip():
             if streamed:
                 yield "reset", {}

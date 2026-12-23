@@ -112,9 +112,9 @@ const storageKey = 'document-library.session'
 const username = process.env.WORKSPACE_TEST_USER || 'integration-browser'
 const password = process.env.WORKSPACE_TEST_PASSWORD || 'Browser integration passphrase 42!'
 const repositoryName = `Browser integration ${Date.now()}`
-const firstText = 'The verified inventory is 8421 items. The refund window is thirty days.\n' +
-  Array.from({ length: 105 }, (_, i) => `Inventory line ${i + 1} records verified pumps, filters, and related stocktake details.\n`).join('')
-const secondText = 'The verified inventory is 8900 items. The refund window is sixty days.\n'
+const firstText = 'The verified inventory is 8421 items. The refund window is thirty days. 【1】 [1]\n' +
+  Array.from({ length: 105 }, (_, i) => `Inventory line ${i + 1} records verified pumps, filters, and related stocktake details. 【1】 [1]\n`).join('')
+const secondText = 'The verified inventory is 8900 items. The refund window is sixty days. 【1】 [1]\n'
 
 function goto(path) {
   return call('Page.navigate', { url: new URL(path, origin).href })
@@ -211,6 +211,7 @@ try {
   await link('Upload files')
   await assignFiles([['inventory.txt', firstText], ['revised.txt', secondText], ['copy.txt', secondText]])
   await click('Chunking options')
+  await choose('Strategy', 'Fixed size')
   await fill('input[name=chunk_size]', '110')
   await fill('input[name=chunk_overlap]', '0')
   await click('Upload files')
@@ -218,11 +219,6 @@ try {
   await link('Back to library')
   await goto(`/?repository=${repository}`)
   await text('2 documents · 2 ready')
-  assert.ok(!requests.some(({ url }) => new URL(url).pathname === api + `/documents_repositories/${repository}/information`))
-  await click('Information in this repository')
-  await text('No topics identified yet.')
-  assert.ok(requests.some(({ url }) => new URL(url).pathname === api + `/documents_repositories/${repository}/information`))
-  await click('Information in this repository')
   assert.equal(await javascript("document.querySelectorAll('a[href^=\"/compare\"]').length"), 0)
   await link('inventory.txt')
   await text('Extracted passages')
@@ -230,6 +226,8 @@ try {
   await text('Previous passages')
   await click('From beginning')
   await text('Passage 1')
+  const originalPassage = await javascript("document.querySelector('article[id^=chunk-]').id.slice(6)")
+  const originalPassageText = await javascript("document.querySelector('article[id^=chunk-] p').textContent")
   await click('Preview original')
   await text('The verified inventory is 8421 items.')
   await click('Download original')
@@ -239,12 +237,20 @@ try {
   await fill('input[name=filename]', 'inventory-original')
   await click('Rename document')
   await until("document.querySelector('h1')?.textContent === 'inventory-original.txt'")
+  await click('Chunking options')
+  assert.equal(await javascript("document.querySelector('select[name=chunk_strategy]').value"), 'fixed_size')
   await click('Reindex document')
   await until("[...document.querySelectorAll('dt')].find(el => el.textContent === 'Processing attempts')?.nextElementSibling?.textContent === '2' && document.querySelector('.ws-status-ready')")
   await text('Passage 1')
   await click('Technical metadata')
   await until("[...document.querySelectorAll('pre')].some(el => el.textContent.includes('\"chunk_overlap\": 0'))")
   const inventory = await javascript('location.pathname.split("/").at(-1)')
+  assert.ok(await javascript("[...document.querySelectorAll('pre')].some(el => el.textContent.includes('\"chunk_strategy\": \"fixed_size\"'))"))
+  await goto(`/documents/${inventory}?chunk=${originalPassage}`)
+  await text('Showing the cited passages from an earlier index')
+  assert.equal(await javascript(`document.getElementById(${JSON.stringify(`chunk-${originalPassage}`)}).querySelector('p').textContent`), originalPassageText)
+  await click('Browse current passages')
+  await until("document.querySelector('article[id^=chunk-]') && !document.body.innerText.includes('Showing the cited passages from an earlier index')")
 
   await goto(`/search?repository=${repository}`)
   await fill('input[name=query]', 'verified inventory')
@@ -290,6 +296,8 @@ try {
   assert.doesNotMatch(await javascript("document.querySelector('.ask-composer-tools').textContent"), /prompt library/i)
   await enterQuestion('What is the verified inventory?')
   await until("[...document.querySelectorAll('article[aria-label=\"Assistant answer\"] summary')].some(el => /confidence/i.test(el.textContent))")
+  await until("[...document.querySelectorAll('.ws-prose a[aria-label^=Citation]')].some(el => el.parentElement.parentElement.textContent === '【1】')")
+  assert.ok(await javascript("[...document.querySelectorAll('.ws-prose a[aria-label^=Citation]')].some(el => el.parentElement.parentElement.textContent === '[1]')"))
   await text('Sources (')
   await click('Sources (')
   await until("document.querySelector('article[aria-label=\"Assistant answer\"] details[open] ul a')")

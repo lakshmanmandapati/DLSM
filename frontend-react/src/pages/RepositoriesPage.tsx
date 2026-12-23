@@ -1,8 +1,8 @@
 import { canReindexDocument, isProcessing } from '../utils/documentOptions'
-import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { FileText, Folder, Pencil, Plus, RefreshCw, Search, Settings, Share2, Trash2, Upload, X } from 'lucide-react'
 import { Link, useOutletContext, useSearchParams } from 'react-router-dom'
-import { deleteRepository, getRepository, getRepositoryInformation, listDocuments, saveRepository } from '../api/documents'
+import { deleteRepository, getRepository, listDocuments, saveRepository } from '../api/documents'
 import type { Authorization } from '../api/client'
 import { DocumentStatusBadge } from '../components/documents/DocumentStatusBadge'
 import { DocumentActionDialog, type DocumentAction } from '../components/documents/DocumentActionDialog'
@@ -13,7 +13,6 @@ import { useAuth } from '../context/useAuth'
 import { useAction } from '../hooks/useAction'
 import { useResource } from '../hooks/useResource'
 import { formatDateTime, formatFileSize } from '../utils/documentFormat'
-import { sourceHref } from '../utils/source'
 
 export function RepositoriesPage() {
   const { authorization } = useAuth()
@@ -77,7 +76,6 @@ export function RepositoriesPage() {
 function RepositoryLibrary({ auth, id, name, refresh, onDeleted }: {
   auth: Authorization; id: string; name: string; refresh: () => void; onDeleted: () => void
 }) {
-  const topicPageSize = 20
   const library = useResource(id, async (signal) => {
     const [repository, documents] = await Promise.all([getRepository(auth, id, signal), listDocuments(auth, id, signal)])
     return { repository, documents }
@@ -88,20 +86,16 @@ function RepositoryLibrary({ auth, id, name, refresh, onDeleted }: {
   const filenameFilter = useRef<HTMLInputElement>(null)
   const documentList = useRef<HTMLUListElement>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [refreshingDocuments, setRefreshingDocuments] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
   const opener = useRef<HTMLButtonElement>(null)
+  const refreshTimer = useRef<number | undefined>(undefined)
   const dialogTitle = useId()
   const [filter, setFilter] = useState('')
   const [type, setType] = useState('')
   const [status, setStatus] = useState('')
   const [order, setOrder] = useState('new')
   const documents = library.data?.documents ?? []
-  const [informationOpen, setInformationOpen] = useState(false)
-  const [topicOffset, setTopicOffset] = useState(0)
-  const topics = useResource(informationOpen ? `${id}:${topicOffset}` : null,
-    (signal) => getRepositoryInformation(auth, id, topicOffset, topicPageSize, signal),
-    (result) => result.active_count > 0 || documents.some(isProcessing))
-  const information = topics.data
   const actionDocument = documents.find((document) => document.id === documentAction?.id)
   const types = [...new Set(documents.map((document) => document.file_type))].sort()
   const displayed = documents.filter((document) =>
@@ -127,6 +121,15 @@ function RepositoryLibrary({ auth, id, name, refresh, onDeleted }: {
     if (documentList.current) documentList.current.scrollTop = 0
   }, [filter, type, status, order])
 
+  useEffect(() => () => window.clearTimeout(refreshTimer.current), [])
+
+  function refreshDocuments() {
+    window.clearTimeout(refreshTimer.current)
+    setRefreshingDocuments(true)
+    library.reload()
+    refreshTimer.current = window.setTimeout(() => setRefreshingDocuments(false), 1000)
+  }
+
   function openDialog(kind: 'settings' | 'share', button: HTMLButtonElement) {
     opener.current = button
     setActiveDialog(kind)
@@ -137,7 +140,8 @@ function RepositoryLibrary({ auth, id, name, refresh, onDeleted }: {
     setConfirmDelete(false)
   }
 
-  return <section className="workspace-panel workspace-stack library-repository" aria-label="Repository documents">
+  return <section className="workspace-panel workspace-stack library-repository" aria-label="Repository documents"
+    aria-busy={refreshingDocuments}>
     <div className="workspace-actions justify-between">
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -156,10 +160,10 @@ function RepositoryLibrary({ auth, id, name, refresh, onDeleted }: {
         {library.data && <p className="workspace-muted text-sm">{library.data.repository.document_count} documents · {library.data.repository.ready_count} ready</p>}
       </div>
       <div className="workspace-actions library-repository-actions">
-        <button className="ws-button" type="button" onClick={() => {
-          library.reload()
-          if (informationOpen) topics.reload()
-        }}>Refresh documents</button>
+        <button className="ws-button" type="button" aria-busy={refreshingDocuments}
+          onClick={refreshDocuments}>
+          <RefreshCw size={15} className={refreshingDocuments ? 'animate-spin' : undefined} aria-hidden /> Refresh documents
+        </button>
         <Link className="ws-button" to={`/ask?repository=${id}`}>Ask</Link>
         <Link className="ws-button" to={`/embeddings/${id}`}>Embedding map</Link>
       </div>
@@ -212,48 +216,6 @@ function RepositoryLibrary({ auth, id, name, refresh, onDeleted }: {
     </dialog>
     <Problem retry={library.reload}>{library.error}</Problem>
     {library.loading && <Loading>Loading documents…</Loading>}
-    {(library.data?.repository.ready_count ?? 0) > 0 && <details className="ws-details"
-      onToggle={(event) => setInformationOpen(event.currentTarget.open)}>
-      <summary>Information in this repository</summary>
-      {topics.loading && <Loading>Loading topics…</Loading>}
-      <Problem retry={topics.reload}>{topics.error}</Problem>
-      {information && <>
-      <p className="workspace-muted mt-2 text-sm">
-        Analyzed {information.profiled_count} of {information.ready_count} ready files
-        {information.total_pdf_pages > 0 && ` · Reviewed ${information.pages_reviewed} of ${information.total_pdf_pages} PDF pages`}.
-        {information.blank_pdf_pages > 0 && ` ${information.blank_pdf_pages} blank.`}
-        {information.unreadable_pdf_pages > 0 && ` ${information.unreadable_pdf_pages} without readable text.`}
-        {information.active_count > 0 && ' Topic analysis is in progress.'}
-        {information.partial_count > 0 && ' Some files have partial analysis.'}
-        {information.unavailable_count > 0 && ' Topic analysis is unavailable for some files.'}
-        {information.unprofiled_count > 0 && ' Open a file to analyze its topics when hosted analysis is enabled.'}
-      </p>
-      {information.topics.length > 0 ? <ul aria-label="Repository topics" tabIndex={0}
-        className="mt-2 max-h-[min(24rem,50dvh)] overflow-y-auto overscroll-contain pr-2">
-        {information.topics.map((topic) => <li key={topic.label} className="border-b border-current/10 py-2 last:border-0">
-          <div className="ws-row">
-            <span>{topic.label}</span>
-            <span className="workspace-muted text-sm">{topic.document_count} {topic.document_count === 1 ? 'file' : 'files'}</span>
-          </div>
-          <p className="workspace-muted text-sm">{topic.summary}</p>
-          <div className="workspace-actions mt-1 text-sm">
-            {(topic.sources?.length ? topic.sources : [topic]).map((source) => <Link key={source.chunk_id}
-              to={sourceHref(source.document_id, source.chunk_id, source.page_number)}
-              aria-label={`Source for ${topic.label}: ${source.filename}${source.page_number != null ? `, page ${source.page_number}` : ''}`}>
-              {topic.document_count > 1 ? `${source.filename}${source.page_number != null ? ` · Page ${source.page_number}` : ''}`
-                : source.page_number != null ? `Page ${source.page_number}` : 'Source passage'}
-            </Link>)}
-          </div>
-        </li>)}
-      </ul> : <p className="workspace-muted mt-2 text-sm">No topics identified yet.</p>}
-      {(topicOffset > 0 || information.total_topics > topicPageSize) && <div className="workspace-actions mt-2" aria-label="Topic pages">
-        <button className="ws-button" type="button" disabled={topicOffset === 0}
-          onClick={() => setTopicOffset((offset) => Math.max(0, offset - topicPageSize))}>Previous topics</button>
-        <button className="ws-button" type="button" disabled={topicOffset + topicPageSize >= information.total_topics}
-          onClick={() => setTopicOffset((offset) => offset + topicPageSize)}>Next topics</button>
-      </div>}
-      </>}
-    </details>}
     {!!documents.length && <div className="workspace-fields library-filters">
       <label className="ws-field">Filename<input ref={filenameFilter} type="search" placeholder="Filter documents" value={filter} onChange={(event) => setFilter(event.target.value)} /></label>
       <label className="ws-field">File type<select value={type} onChange={(event) => setType(event.target.value)}>
@@ -268,7 +230,9 @@ function RepositoryLibrary({ auth, id, name, refresh, onDeleted }: {
       </select></label>
     </div>}
     {library.data && !displayed.length && <Empty>{documents.length ? 'No documents match these filters.' : 'This repository has no documents. Upload files to start indexing.'}</Empty>}
-    {displayed.length > 0 && <ul ref={documentList} aria-label="Documents" tabIndex={0} className="document-list grid gap-2">
+    {displayed.length > 0 && <div className="document-list-frame">
+      <ul ref={documentList} aria-label="Documents" tabIndex={0}
+        className={`document-list grid gap-2 ${refreshingDocuments ? 'is-refreshing' : ''}`}>
       {displayed.map((document) => <li className="workspace-panel flex flex-wrap items-start justify-between gap-3" key={document.id}>
         <div className="flex min-w-0 flex-[1_1_15rem] items-start gap-3">
           <span className="ws-selected grid size-10 shrink-0 place-items-center rounded-lg"><FileText size={19} aria-hidden /></span>
@@ -303,12 +267,16 @@ function RepositoryLibrary({ auth, id, name, refresh, onDeleted }: {
           </div>
         </div>
       </li>)}
-    </ul>}
+      </ul>
+    </div>}
     {documentAction && actionDocument && <DocumentActionDialog key={`${documentAction.id}:${documentAction.kind}`}
       auth={auth} document={actionDocument} kind={documentAction.kind} onClose={() => setDocumentAction(null)}
       onChanged={() => {
         if (documentAction.kind === 'delete') filenameFilter.current?.focus()
         library.reload()
       }} />}
+    {refreshingDocuments && <div className="document-refresh-overlay" role="status" aria-label="Refreshing documents">
+      <RefreshCw size={20} className="animate-spin" aria-hidden />
+    </div>}
   </section>
 }

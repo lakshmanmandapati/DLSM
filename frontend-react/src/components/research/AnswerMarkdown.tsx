@@ -106,14 +106,14 @@ export function AnswerMarkdown({ content, citations = [] }: { content: string; c
   const sources = new Map(citations.map((citation) => [citation.number, citation]))
   function linkCitations(children: ReactNode) {
     return Children.map(children, (child) => typeof child !== 'string' ? child :
-      child.split(/(\[\d+(?:\s*,\s*\d+)*\])/g).map((part, index) => {
-        if (!/^\[\d/.test(part)) return part
-        return <span key={index}>[{part.slice(1, -1).split(',').map((number, position) => {
+      child.split(/(\[\d+(?:\s*,\s*\d+)*\]|【\d+(?:\s*,\s*\d+)*】)/g).map((part, index) => {
+        if (!/^(?:\[\d+(?:\s*,\s*\d+)*\]|【\d+(?:\s*,\s*\d+)*】)$/.test(part)) return part
+        return <span key={index}>{part[0]}{part.slice(1, -1).split(',').map((number, position) => {
           const citation = sources.get(Number(number))
           return <span key={position}>{position > 0 && ', '}{citation
             ? <Link to={sourceHref(citation.document_id, citation.chunk_id, citation.page_number)} aria-label={`Citation ${citation.number}: ${citation.filename}`}>{citation.number}</Link>
             : number.trim()}</span>
-        })}]</span>
+        })}{part.at(-1)}</span>
       }))
   }
   return <div className="ws-prose">

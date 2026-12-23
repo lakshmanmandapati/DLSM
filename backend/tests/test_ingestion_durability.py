@@ -43,6 +43,10 @@ class RateLimitError(Exception):
 
 
 class TestClassification:
+    def test_layout_recursive_chunking_signature_tracks_ocr_fallback_version(self):
+        assert ingestion._chunking_signature("layout_recursive", 500, 50)["version"] == 7
+        assert ingestion._chunking_signature("topic", 500, 50)["version"] == 4
+
     @pytest.mark.parametrize(
         "exc",
         [

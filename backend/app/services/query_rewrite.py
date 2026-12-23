@@ -86,10 +86,12 @@ async def rewrite_query(
     if not needs_context(question):
         return RewriteResult(query=question)
 
-    if settings.LLM_PROVIDER == "mock" or not settings.GROQ_API_KEY:
+    from app.services.llm import LLMService
+
+    if settings.LLM_PROVIDER == "mock" or not LLMService.configured_api_key():
         return heuristic_rewrite(question, history)
 
-    from app.services.llm import LLMService, describe
+    from app.services.llm import describe
 
     transcript = "\n".join(
         f"{turn['role'].upper()}: {(turn.get('content') or '')[:600]}"

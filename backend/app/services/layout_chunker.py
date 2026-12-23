@@ -130,6 +130,13 @@ class LayoutRecursiveChunker:
         spans = []
         for index, block in enumerate(blocks):
             text = ("\n\n" if index else "") + block.text
+            if index and self.count(block.text) <= self.size < self.count(text):
+                # A complete block that fits on its own must not be split just
+                # because of the separator from the previous block.
+                if current.strip():
+                    yield current, list(dict.fromkeys(source for _, source in spans))
+                current, spans = "", []
+                text = block.text
             for part in recursive_parts(text, self.size, self.count):
                 if self.count(current + part) > self.size:
                     if current.strip():

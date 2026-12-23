@@ -1,8 +1,16 @@
 # Document Assistant system architecture
 
-The Ask page defaults to **RAG with streaming**. RAG loads recent chat messages, may rewrite the latest question for search, runs one scoped retrieval pass, and sends the original question and retrieved excerpts to the answer model. **Agent** is a separate mode selected under Answer options. It lets the model choose and repeat three document read tools. Both modes use the same index built when the upload is processed.
+The Ask page defaults to **RAG with streaming**. RAG loads recent chat messages, may rewrite the latest question for search, runs one scoped retrieval pass, and sends the original question and retrieved excerpts to the answer model. **Agent** is a separate mode selected under Answer options. It can search, list documents, read sections, verify source quotes, and calculate values from quoted evidence. Both modes use the same index built when the upload is processed.
 
-The [pasted transcript](</Users/lakshmanmandapati/.codex/attachments/e31f996b-ff33-44ab-b864-302c2dbe1d3f/Pasted text.txt>) labels the test run RAG with openai/gpt-oss-20b. The diagrams reflect the current checkout. The original scan, deployed settings, rewritten queries and raw retrieval payloads from that run are unavailable, so the exact cause of each individual turn remains unverified.
+The diagrams reflect the current checkout. A user-provided transcript referenced RAG with openai/gpt-oss-20b, but the original scan, deployed settings, rewritten queries and raw retrieval payloads are unavailable, so the exact cause of each individual turn remains unverified.
+
+## Architecture changes in this checkout
+
+- The upload and indexing path now includes selective vision analysis. Local layout detection and figure classification identify chart, diagram and formula regions; eligible figure crops go to the configured vision model, while formula crops can use local formula OCR. The generated captions are added to the document text before chunking and embedding, so existing RAG and Agent retrieval can find visual content without a separate query-time vision call.
+- Agent mode now routes through a request-local evidence ledger. It assigns stable passage IDs, validates quoted source text and numeric claims, and supports bounded calculations before releasing an answer.
+- Agent streaming buffers candidate text until validation completes. A correction attempt can repair a draft; failing that, independently validated claims can be returned as a partial answer.
+- Reindexing copies the prior chunk generation into an archive so historical citations can still resolve to their original context. The active search index continues to use current chunks.
+- Repository and document topic profiling was removed from ingestion and the API. The standalone `topic` chunking strategy remains available; it does not require the removed profiling worker.
 
 ## High level Mermaid architecture
 
@@ -15,8 +23,15 @@ flowchart TB
         ACCEPT["FastAPI validates files and saves pending records"]
         FILES[("Original bytes in local storage or S3")]
         Q["Celery via Redis, or inline queue"]
-        EXT["Worker opens file and extracts page text"]
-        OCR["OCR for eligible scan pages<br/>Optional image captions"]
+        EXT["Worker extracts native PDF text<br/>and page structure"]
+        OCR["Configured OCR provider<br/>recognizes scanned or raster text"]
+        LAYOUT["Local PP-DocLayoutV2<br/>detects page regions and boxes"]
+        SELECT["Confidence and type filtering<br/>deduplicate overlapping regions"]
+        CLASSIFY["Local CLIP zero-shot classifier<br/>screens generic figure/image crops"]
+        VLM["Configured hosted VLM<br/>describes selected chart/diagram crops"]
+        MATH["Local PP-FormulaNet OCR<br/>transcribes formula crops"]
+        META["Record per-region status, bounds,<br/>confidence and provider token usage"]
+        TEXT["Combine extracted text, OCR text,<br/>VLM descriptions and formula text"]
         CH["Build page-linked text chunks"]
         EMB["Embed chunks in batches and mark document ready"]
         UP --> ACCEPT
@@ -24,9 +39,30 @@ flowchart TB
         ACCEPT --> Q
         Q --> EXT
         FILES --> EXT
-        EXT -->|"Native page text"| CH
-        EXT -->|"OCR or caption conditions met"| OCR --> CH
+        EXT -->|"Selectable/native text"| TEXT
+        EXT -->|"Page needs OCR"| OCR --> TEXT
+        EXT -->|"PDF diagrams scope enabled"| LAYOUT --> SELECT
+        SELECT -->|"Generic figure/image"| CLASSIFY
+        SELECT -->|"Chart or diagram passes region threshold"| VLM
+        CLASSIFY -->|"Chart or diagram passes CLIP threshold"| VLM
+        SELECT -->|"Formula region and math OCR enabled"| MATH
+        VLM -->|"Short searchable description"| TEXT
+        MATH -->|"Recognized formula text"| TEXT
+        OCR -.->|"OCR status"| META
+        SELECT -.->|"Selected/rejected regions"| META
+        CLASSIFY -.->|"Predicted class and confidence"| META
+        VLM -.->|"Caption result and reported usage"| META
+        MATH -.->|"Formula result"| META
+        TEXT --> CH
+        LAYOUT -.-> META
         CH --> EMB
+    end
+
+    subgraph VisionLimits["Vision behavior and limits"]
+        GATE["Selective PDF vision: diagrams scope<br/>Layout confidence ≥ configured threshold<br/>Region confidence ≥ configured threshold<br/>CLIP threshold for generic figures"]
+        BUDGET["Defaults: max 20 VLM caption attempts/document<br/>max 8 selected visual regions/page<br/>5 vision requests/minute; 2 retries<br/>256 output tokens per crop"]
+        VISION_MODE["VISION_PROVIDER=off by code default<br/>.env.example selects Gemini<br/>legacy PDF and standalone image paths remain"]
+        GATE --> BUDGET --> VISION_MODE
     end
 
     subgraph Data["PostgreSQL and pgvector"]
@@ -41,10 +77,12 @@ flowchart TB
         MODE{"Requested mode"}
         REWRITE["RAG: rewrite eligible follow-up"]
         SEARCH["Shared retrieval: vector and optional keyword search"]
-        GEN["RAG model: original question, history and numbered excerpts"]
+        GEN["RAG model: original question, history and numbered text excerpts"]
         AG["Agent model: question, history and tool schemas"]
-        TOOL["Execute selected read tool"]
-        FINAL["Collect citations, score confidence and save both messages"]
+        TOOL["Scoped search, list, section read, quote check or calculation"]
+        LEDGER["Request-local evidence ledger<br/>stable citation IDs, verified quotes and calculations"]
+        CHECK["Validate citations and numeric claims<br/>retry or recover supported partial claims"]
+        FINAL["Score confidence and save both messages"]
         UI["Show answer, sources and confidence"]
         WEB --> API --> HIST --> MODE
         MODE -->|"RAG, default"| REWRITE --> SEARCH
@@ -53,8 +91,11 @@ flowchart TB
         AG -->|"Tool call"| TOOL
         TOOL -->|"Search documents"| SEARCH
         SEARCH -->|"Agent search evidence"| AG
-        TOOL -->|"List files or read a section"| AG
-        AG -->|"Final answer"| FINAL
+        TOOL -->|"List, read, quote-check or calculate"| LEDGER
+        LEDGER --> AG
+        AG -->|"Candidate answer"| CHECK
+        CHECK -->|"Correction request"| AG
+        CHECK -->|"Accepted answer"| FINAL
         FINAL --> UI
     end
 
@@ -71,6 +112,8 @@ flowchart TB
     AG -. "Live tokens and tool steps" .-> UI
 ```
 
+Vision captions are generated during ingestion, then treated as ordinary extracted text for chunking and text embedding. At question time, retrieval sends text excerpts to the RAG or Agent model; it does not reopen the PDF page or call the VLM. Vision output is therefore searchable evidence, not a separate image index. The per-document caption budget is a cap on VLM attempts, not a token budget; provider-reported input/output token usage is recorded when available.
+
 ## What happens when the user presses Send
 
 | Stage | Trigger and behavior | Scripts |
@@ -82,8 +125,8 @@ flowchart TB
 | Rewrite the RAG search query | With rewriting enabled and a prior distinct user question, a short question, continuation opener or referring word like “those” or “there” can trigger a rewrite. The LLM uses recent messages to produce a standalone search query. The fallback on model call failure, mock or keyless mode can prepend the previous user question. | [rewrite rules](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/query_rewrite.py:40>), [rewrite execution](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/query_rewrite.py:79>) |
 | Retrieve indexed evidence | Embed the search text and rank chunks by cosine similarity. If hybrid search is enabled, also run PostgreSQL English full text search and fuse the two rankings. Optionally apply a cross encoder. Return up to top_k passages, default five, within the user’s organization, session repository and optional file filter. Search requires completed documents with embeddings for the active embedding model. | [search](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/retrieval.py:25>), [embedding.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/embedding.py:98>), [reranker.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/reranker.py:35>), [ranking defaults](</Users/lakshmanmandapati/Local/Intern Master/backend/app/core/config.py:173>) |
 | Generate the RAG answer | The search uses the rewritten query. The answer model sees the original user question, recent user and assistant text, the numbered excerpts retrieved for this turn and a system prompt asking for citations or an insufficient-evidence reply. | [RAG branch](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/chat.py:338>), [system prompt](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/llm.py:47>), [prompt assembly](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/llm.py:185>) |
-| Execute Agent tools | Pydantic AI gets the original question, recent history and three tool schemas. A model tool call runs the corresponding scoped Python function and returns its result to the model. The model can call tools again or finish. The model request limit defaults to six. This branch bypasses the separate RAG rewrite. | [tool registration](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:465>), [run_agent](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:638>), [request limit default](</Users/lakshmanmandapati/Local/Intern Master/backend/app/core/config.py:164>) |
-| Return and save the result | The API maps excerpts to citations, calculates confidence after generation and commits both messages. Streaming can send a RAG query event or Agent step events plus citations and tokens, then done. The UI displays the final answer, mode, model, sources and confidence. | [citation mapping](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/chat.py:78>), [commit and response](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/chat.py:374>), [confidence.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/confidence.py:43>), [stream client](</Users/lakshmanmandapati/Local/Intern Master/frontend-react/src/api/ask.ts:26>), [Answer.tsx](</Users/lakshmanmandapati/Local/Intern Master/frontend-react/src/components/research/Answer.tsx:64>) |
+| Execute Agent tools | Pydantic AI gets the original question, recent history and seven tool schemas: search, list, section read, exact-phrase check, quote check, calculation and year-over-year calculation. Every operation is scoped using authenticated request context. Model requests, tool calls and passage collection have configurable limits; the defaults are 14, 32 and 60. The branch bypasses the separate RAG rewrite. | [tool registration](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:465>), [run_agent](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:638>), [limits](</Users/lakshmanmandapati/Local/Intern Master/backend/app/core/config.py:168>) |
+| Validate, return and save | Agent answers pass citation and numeric checks before the text is released to the stream. Failed checks trigger a correction attempt; if that fails, independently validated claims can be recovered as a marked partial answer. Quick RAG still follows its own single-generation path. The API calculates confidence and commits both messages. | [evidence ledger](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/evidence.py>), [answer validation](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:539>), [commit and response](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/chat.py:374>), [confidence.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/confidence.py:43>) |
 
 ### What triggers Agent actions
 
@@ -91,7 +134,10 @@ flowchart TB
 |---|---|---|
 | list_documents | The model asks for filenames, file IDs or statuses. | Lists up to 50 records in the session repository and respects any selected files. The list can show files still processing. [list_documents_tool](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:338>) |
 | search_documents | The model supplies a search phrase and optionally a document ID. It can issue multiple searches. | Calls the shared retrieval service with the authenticated organization, repository and selection scope. [search_documents_tool](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:284>) |
-| read_document_section | The model supplies a document ID and chunk range to expand or read. | Reads up to 10 ordered chunks per call from a completed document in scope. Chunks surfaced by either read tool keep one citation number per Agent run. [read_document_section_tool](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:384>), [citation registry](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:190>) |
+| check_exact_phrase | The question asks whether exact wording occurs or the answer needs to claim that exact wording is absent. | Scans normalized extracted text from every document in the selected scope, including matches crossing adjacent passage boundaries. A no-match result is conclusive only when all documents in scope have completed processing and passage indices have no gaps. Matching passages are registered for normal citations. [check_exact_phrase_tool](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:352>), [exact scan](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/retrieval.py:25>) |
+| read_document_section | The model supplies a document ID and chunk range to expand or read. | Reads up to 10 ordered chunks per call from a completed document in scope. A request-local ledger keeps citation numbers stable across tools. [read_document_section_tool](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py:384>), [citation registry](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/evidence.py>) |
+| check_evidence | The model supplies an excerpt citation and a source quote. | Confirms the quote occurs verbatim in registered evidence before it is used as a calculation input. |
+| calculate / calculate_year_over_year | The model supplies quoted numbers and citations or a prior verified calculation. | Performs bounded decimal operations and returns calculation IDs plus the supporting citation numbers. |
 
 Upload, reindex, sharing, chat export and feedback run through their own UI actions and API endpoints. [upload](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/documents.py:91>) · [reindex](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/documents.py:452>) · [sharing](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/shares.py:75>) · [export](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/chat.py:191>) · [feedback](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/chat.py:498>)
 
@@ -101,8 +147,8 @@ Upload, reindex, sharing, chat export and feedback run through their own UI acti
 |---|---|---|
 | Upload and store | The upload screen posts multipart files, a repository ID and chunk options. The API checks access, validates and hashes files, skips duplicate content in the repository, saves original bytes in local storage or S3, and commits a pending document record. It returns HTTP 202. | [UploadPage.tsx](</Users/lakshmanmandapati/Local/Intern Master/frontend-react/src/pages/UploadPage.tsx:38>), [multipart request](</Users/lakshmanmandapati/Local/Intern Master/frontend-react/src/api/documents.ts:38>), [upload endpoint](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/documents.py:91>), [uploads.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/uploads.py:79>), [storage.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/storage.py:241>) |
 | Dispatch and claim | After commit, enqueue the document via Celery and Redis or the inline queue. The worker claims the record, marks it processing, opens the stored file and runs the configured malware scan before extraction. | [dispatch from API](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/documents.py:244>), [celery_app.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/core/celery_app.py:6>), [worker claim](</Users/lakshmanmandapati/Local/Intern Master/backend/app/tasks/ingestion.py:101>), [open and scan](</Users/lakshmanmandapati/Local/Intern Master/backend/app/tasks/ingestion.py:155>), [malware.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/malware.py:25>) |
-| Extract PDF text and OCR | PyMuPDF reads native text page by page. A page below the text threshold that has images or drawings also gets rendered and passed through OCR. The default threshold is 100 characters and the default engine is Tesseract. Optional vision adds short searchable captions for eligible pages. | [PDF extraction](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/extractor.py:183>), [OCR routing](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/ocr.py:63>), [vision.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/vision.py:63>), [OCR and vision defaults](</Users/lakshmanmandapati/Local/Intern Master/backend/app/core/config.py:104>) |
-| Chunk and persist | The default upload uses layout-aware recursive splitting with a 500-token limit and up to 50 tokens of overlap within each section. The worker saves text, page number, chunk order, section and available layout metadata in PostgreSQL as it reads the file. | [upload defaults](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/documents.py:101>), [layout extraction](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/layout.py>), [recursive chunker](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/layout_chunker.py>), [chunk writes](</Users/lakshmanmandapati/Local/Intern Master/backend/app/tasks/ingestion.py:382>), [Chunk model](</Users/lakshmanmandapati/Local/Intern Master/backend/app/models.py:174>) |
+| Extract PDF text, OCR and visual descriptions | PyMuPDF reads native text page by page. The configured OCR provider processes pages or raster text that need OCR. In selective vision mode, PP-DocLayoutV2 detects page regions; detector confidence and region type filter candidates, while local CLIP classifies generic figure/image regions. Eligible chart and diagram crops go to the configured VLM, with a limit of 20 caption attempts per document and 8 selected visual regions per page by default. Formula crops use local PP-FormulaNet OCR when enabled. Region bounds, confidence, caption status and reported token usage are stored with the document. Legacy PDF vision and standalone image uploads remain available. | [PDF extraction](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/extractor.py:183>), [region detection and classification](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/region_detector.py:92>), [OCR routing](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/ocr.py:63>), [vision.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/vision.py:63>), [OCR and vision settings](</Users/lakshmanmandapati/Local/Intern Master/backend/app/core/config.py:104>) |
+| Chunk and persist | The default upload uses layout-aware recursive splitting with a 500-token limit and up to 50 tokens of overlap within each section. The worker saves text, page number, chunk order, section and available layout metadata in PostgreSQL as it reads the file. During reindex, the prior generation is archived so existing citations can still open their source passages. | [upload defaults](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/documents.py:101>), [layout extraction](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/layout.py>), [recursive chunker](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/layout_chunker.py>), [chunk writes](</Users/lakshmanmandapati/Local/Intern Master/backend/app/tasks/ingestion.py:382>), [archive migration](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/migrations/versions/f2e8c4a6b1d0_archive_superseded_chunks.py>) |
 | Embed and make searchable | Indexing embeds chunks in batches, saves vectors with their model name and marks the document completed once embedding finishes. A paused job can resume from durable progress. | [worker state and resume](</Users/lakshmanmandapati/Local/Intern Master/backend/app/tasks/ingestion.py:240>), [embedding batches](</Users/lakshmanmandapati/Local/Intern Master/backend/app/tasks/ingestion.py:452>), [ChunkEmbedding model](</Users/lakshmanmandapati/Local/Intern Master/backend/app/models.py:206>), [HNSW vector index](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/migrations/versions/a1b2c3d4e5f6_rag_vector_index.py:13>), [GIN full text index](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/migrations/versions/a7b9c1d3e5f8_chat_history_hybrid_search.py:26>) |
 
 For this PDF path, the index holds **page-linked text and vectors**. It has no invoice record or line-item schema. Ask can use item rows when extraction captures them as readable text and retrieval surfaces them. Asking a question does not rerun OCR or send the original page image to the answer model. A small native text layer above the OCR threshold can skip OCR, and an OCR engine failure can return placeholder mock text. A completed status therefore describes the indexing job rather than the accuracy of every page. [PDF OCR condition](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/extractor.py:208>) · [OCR fallbacks](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/ocr.py:86>) · [data model](</Users/lakshmanmandapati/Local/Intern Master/backend/app/models.py:111>) · [RAG generation](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/chat.py:338>)
@@ -120,7 +166,7 @@ For this PDF path, the index holds **page-linked text and vectors**. It has no i
 
 [Rewrite rules](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/query_rewrite.py:40>) · [Scope and ranking](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/retrieval.py:37>) · [Grounding and fallback prompt](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/llm.py:47>)
 
-**Why the unsupported “Yes” still scored 70%.** The confidence code combines retrieval similarity with valid citation marker coverage. It checks whether a cited number exists, without checking whether the passage proves that invoice records are present. The short “Yes.” is also below the four-word threshold for counting a claim. The UI shows the number of returned citation entries, which can all come from one file. [claim parser](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/confidence.py:21>) · [score calculation](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/confidence.py:62>) · [source display](</Users/lakshmanmandapati/Local/Intern Master/frontend-react/src/components/research/Answer.tsx:40>)
+**Confidence is a retrieval and citation signal, not proof of semantic entailment.** Agent mode now verifies that citation IDs exist and checks numeric claims against cited source numbers, but the model still interprets whether a passage supports the meaning of a statement. Quick RAG confidence also should not be read as a factuality guarantee. The UI's source count is a count of cited passages; multiple passages can come from one file. [claim parser](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/confidence.py:21>) · [score calculation](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/confidence.py:62>) · [source display](</Users/lakshmanmandapati/Local/Intern Master/frontend-react/src/components/research/Answer.tsx:40>)
 
 ## How to locate the failure on a replay
 
@@ -131,11 +177,11 @@ For this PDF path, the index holds **page-linked text and vectors**. It has no i
 | Actual search query and returned chunks | A correctly scoped query with irrelevant chunks points to retrieval, document scope or chunking. | [retrieval ranks](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/retrieval.py:71>), [citation fields](</Users/lakshmanmandapati/Local/Intern Master/backend/app/api/v1/chat.py:78>) |
 | Returned passages and final answer | When passages only describe reports and the answer asserts an attached invoice, generation made an unsupported inference. | [answer prompt](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/llm.py:47>), [confidence assessment](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/confidence.py:78>) |
 
-The current implementation already uses conversation history. To make these interactions consistent, the missing behavior is to retain **what the user is asking to do and which previous evidence they are referring to**. For this conversation that means recognizing an invoice existence question across both wordings, carrying the two earlier reports and their passage IDs into “Explain those,” and requiring record-level evidence before claiming an invoice exists. Selecting Agent enables more flexible searches, while its tools still rely on the same indexed data.
+These examples show a product boundary that remains: chat history supplies recent text, but a new RAG turn does not automatically carry prior turn citations into the evidence set. Agent mode can make additional scoped searches and validate quoted numbers, but it cannot recover content absent from extraction or guarantee semantic entailment. A future architecture iteration could model entities and references explicitly if the product needs stable cross-turn evidence carryover or record-level existence checks.
 
 ## Python source index
 
-The inventory covers 107 Python files in the checkout, including 60 application files, one backend utility, 34 backend test and fixture files and 12 practice files. The main tables trace production code. The index below links every Python file and shows where it fits. Existing tests were read as source. This review did not run the application or replay the uploaded scan.
+The inventory covers the Python application, backend utilities, migrations, tests and practice examples present when this document was last updated. The tables below are a source index, not a guarantee that every file has been functionally exercised. See the root README for runnable checks. The original scan and deployed settings referenced by the prompt trace are not available in this repository, so that replay remains unverified.
 
 ### Application and backend utility (50)
 
@@ -161,6 +207,7 @@ The inventory covers 107 Python files in the checkout, including 60 application 
 | [backend/app/core/security.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/core/security.py>) | Password hashing and JWT helpers |
 | [backend/app/core/upload_limit.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/core/upload_limit.py>) | Upload request size middleware |
 | [backend/app/db/base_class.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/base_class.py>) | SQLAlchemy declarative base and table naming |
+| [backend/app/db/migrations/env.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/migrations/env.py>) | Alembic runtime and database connection |
 | [backend/app/db/session.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/session.py>) | Async PostgreSQL engine and session factory |
 | [backend/app/eval/__init__.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/eval/__init__.py>) | Package initializer |
 | [backend/app/eval/__main__.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/eval/__main__.py>) | CLI entry point for evaluation |
@@ -169,6 +216,7 @@ The inventory covers 107 Python files in the checkout, including 60 application 
 | [backend/app/models.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/models.py>) | ORM models and relationships |
 | [backend/app/schemas.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/schemas.py>) | Pydantic request and response models |
 | [backend/app/services/agent.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/agent.py>) | Pydantic AI tool loop, steps and citations |
+| [backend/app/services/evidence.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/evidence.py>) | Request-local passage registry, quote checks, calculations and answer validation |
 | [backend/app/services/audit.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/audit.py>) | Write audit records |
 | [backend/app/services/chunker.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/chunker.py>) | Layout-aware recursive, topic, token, sentence and Markdown chunking |
 | [backend/app/services/confidence.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/services/confidence.py>) | Post-generation scoring of retrieval and citation signals |
@@ -192,7 +240,7 @@ The inventory covers 107 Python files in the checkout, including 60 application 
 | [backend/app/tasks/ingestion.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/tasks/ingestion.py>) | Queue dispatch, extraction, embedding, retries and recovery |
 | [backend/scripts/export_openapi.py](</Users/lakshmanmandapati/Local/Intern Master/backend/scripts/export_openapi.py>) | Utility that imports the FastAPI app to export its OpenAPI schema |
 
-### Database migrations (11)
+### Database migrations (12)
 
 | Script | Role |
 |---|---|
@@ -207,15 +255,15 @@ The inventory covers 107 Python files in the checkout, including 60 application 
 | [backend/app/db/migrations/versions/c3d5e7f9a2b4_auth_sessions_invites.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/migrations/versions/c3d5e7f9a2b4_auth_sessions_invites.py>) | Auth sessions invites |
 | [backend/app/db/migrations/versions/c9e1a3b5d7f0_share_links_prompts_confidence.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/migrations/versions/c9e1a3b5d7f0_share_links_prompts_confidence.py>) | Share links prompts confidence |
 | [backend/app/db/migrations/versions/d4e6f8a0b2c5_document_storage_ingestion.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/migrations/versions/d4e6f8a0b2c5_document_storage_ingestion.py>) | Document storage ingestion |
+| [backend/app/db/migrations/versions/f2e8c4a6b1d0_archive_superseded_chunks.py](</Users/lakshmanmandapati/Local/Intern Master/backend/app/db/migrations/versions/f2e8c4a6b1d0_archive_superseded_chunks.py>) | Preserve superseded chunks for existing citation links |
 
-### Backend tests and fixtures (34)
+### Backend tests and fixtures (36)
 
 | Script | Role |
 |---|---|
 | [backend/tests/conftest.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/conftest.py>) | Shared fixtures and database availability |
 | [backend/tests/sqlite_harness.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/sqlite_harness.py>) | SQLite fixture support |
 | [backend/tests/test_access_control.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_access_control.py>) | Password, token and secret settings |
-| [backend/tests/test_agent.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_agent.py>) | Agent routing, limits, tools and citation registry |
 | [backend/tests/test_api.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_api.py>) | Core HTTP routes, setup, auth and inline ingest |
 | [backend/tests/test_auth_flows.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_auth_flows.py>) | Refresh reuse and logout behavior |
 | [backend/tests/test_auth_hardening.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_auth_hardening.py>) | Concurrent refresh and login handling |
@@ -233,9 +281,11 @@ The inventory covers 107 Python files in the checkout, including 60 application 
 | [backend/tests/test_large_documents.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_large_documents.py>) | Streaming extraction, OCR, vision, pacing and resume |
 | [backend/tests/test_llm_prompt.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_llm_prompt.py>) | RAG excerpt numbering and prompt content |
 | [backend/tests/test_llm_robustness.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_llm_robustness.py>) | Model fallbacks, history and robustness |
+| [backend/tests/test_layout_chunker.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_layout_chunker.py>) | Layout-aware section and table chunking |
 | [backend/tests/test_malware.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_malware.py>) | Scanner adapter and replies |
 | [backend/tests/test_observability.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_observability.py>) | Logging context, middleware and readiness |
 | [backend/tests/test_product_api.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_product_api.py>) | Repositories, documents, chat, feedback and streaming |
+| [backend/tests/test_practice_database.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_practice_database.py>) | Safe standalone database practice module behavior |
 | [backend/tests/test_rate_limit.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_rate_limit.py>) | Counters, fallback and endpoint limits |
 | [backend/tests/test_retrieval_db.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_retrieval_db.py>) | Database search, hybrid ranking and scoping |
 | [backend/tests/test_retrieval_quality.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_retrieval_quality.py>) | Rewrites, fusion, reranking and evaluation |
@@ -247,11 +297,13 @@ The inventory covers 107 Python files in the checkout, including 60 application 
 | [backend/tests/test_uploads.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_uploads.py>) | File validation and streaming upload spooling |
 | [backend/tests/test_zip_safety.py](</Users/lakshmanmandapati/Local/Intern Master/backend/tests/test_zip_safety.py>) | Archive bounds and Office container handling |
 
-### Python practice modules (12)
+### Python practice modules (14)
 
 | Script | Role |
 |---|---|
 | [python_fundamental/__init__.py](</Users/lakshmanmandapati/Local/Intern Master/python_fundamental/__init__.py>) | Package initializer |
+| [python_fundamental/database.py](</Users/lakshmanmandapati/Local/Intern Master/python_fundamental/database.py>) | SQLite practice database setup and CRUD examples |
+| [python_fundamental/document_information.py](</Users/lakshmanmandapati/Local/Intern Master/python_fundamental/document_information.py>) | Practice information extraction and profile examples |
 | [python_fundamental/models.py](</Users/lakshmanmandapati/Local/Intern Master/python_fundamental/models.py>) | Practice document representations and examples |
 | [python_fundamental/modules_practice/document_agent/__init__.py](</Users/lakshmanmandapati/Local/Intern Master/python_fundamental/modules_practice/document_agent/__init__.py>) | Package initializer |
 | [python_fundamental/modules_practice/document_agent/__main__.py](</Users/lakshmanmandapati/Local/Intern Master/python_fundamental/modules_practice/document_agent/__main__.py>) | Practice command entry point |

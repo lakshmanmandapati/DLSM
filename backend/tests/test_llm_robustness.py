@@ -187,12 +187,15 @@ class TestGenerateAnswer:
         assert result["tokens_used"] == 0
 
     def test_fallback_equal_to_main_is_ignored(self, monkeypatch):
+        monkeypatch.setattr(settings, "LLM_PROVIDER", "groq")
         monkeypatch.setattr(settings, "GROQ_MODEL", "m")
         monkeypatch.setattr(settings, "LLM_FALLBACK_MODEL", " m ")
         assert LLMService.candidate_models() == ["m"]
 
-    async def test_mock_mode_still_works_without_a_key(self, monkeypatch):
-        monkeypatch.setattr(settings, "GROQ_API_KEY", "")
+    @pytest.mark.parametrize("provider, key_setting", [("groq", "GROQ_API_KEY"), ("deepseek", "DEEPSEEK_API_KEY")])
+    async def test_mock_mode_still_works_without_a_key(self, monkeypatch, provider, key_setting):
+        monkeypatch.setattr(settings, "LLM_PROVIDER", provider)
+        monkeypatch.setattr(settings, key_setting, "")
         result = await LLMService.generate_answer("Q?", [chunk()])
         assert result["model"] == "mock"
         assert result["prompt_tokens"] == 0 and result["completion_tokens"] == 0
@@ -200,6 +203,7 @@ class TestGenerateAnswer:
     async def test_the_sdk_does_not_retry_on_its_own(self, monkeypatch):
         """Hidden SDK retries would multiply ours. The client gets max_retries=0."""
         pytest.importorskip("groq")
+        monkeypatch.setattr(settings, "LLM_PROVIDER", "groq")
         monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test")
         monkeypatch.setattr(LLMService, "_cached_client", None)
         client = LLMService._client()

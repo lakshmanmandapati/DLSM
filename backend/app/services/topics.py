@@ -2,10 +2,6 @@
 
 import re
 
-INFORMATION_PROFILE_KEY = "information_profile"
-INFORMATION_PROFILE_VERSION = 2
-INFORMATION_JOB_KEY = "information_job"
-
 _MARKDOWN = re.compile(r"^#{1,6}\s+(.+?)\s*#*$")
 _NUMBERED = re.compile(r"^(?:section\s+\d+(?:\.\d+)*[.)]?|\d+(?:\.\d+)*[.)]|\d+(?:\.\d+)+)\s+(.+)$", re.IGNORECASE)
 _HEADING_WORD = re.compile(r"[\w&'/-]+")
@@ -31,10 +27,6 @@ def section_heading(line: str) -> str | None:
     if label.endswith(":") or (title_style and (len(words) > 1 or title.isupper())):
         return title
     return None
-
-
-def label_key(label: str) -> str:
-    return " ".join(label.casefold().split())
 
 
 def with_section_context(content: str, metadata: dict | None) -> str:

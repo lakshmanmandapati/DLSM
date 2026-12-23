@@ -16,11 +16,6 @@ export function isProcessing(document: DocumentRecord) {
   return document.status === 'pending' || document.status === 'processing'
 }
 
-export function isAnalyzingInformation(document: DocumentRecord) {
-  const state = document.meta_data.information_job?.state
-  return state === 'queued' || state === 'running'
-}
-
 export function canReindexDocument(document: DocumentRecord) {
   const paused = document.status === 'pending' && document.meta_data.progress?.stage === 'paused'
   return !document.meta_data.quarantined && (!isProcessing(document) || paused)

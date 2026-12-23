@@ -203,8 +203,14 @@ class S3Storage(Storage):
                 raise translated from exc
 
     def iter_bytes(self, key: str) -> Iterator[bytes]:
+        chunks, _, _ = self.open_bytes(key)
+        return chunks
+
+    def open_bytes(self, key: str, byte_range: tuple[int, int] | None = None) -> tuple[Iterator[bytes], int | None, str | None]:
+        """Open an object or an inclusive byte range and return its HTTP metadata."""
+        options = {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range else {}
         try:
-            response = self.client.get_object(Bucket=self.bucket, Key=self._object_key(key))
+            response = self.client.get_object(Bucket=self.bucket, Key=self._object_key(key), **options)
         except Exception as exc:
             raise self._translate(exc, key) from exc
 
@@ -217,7 +223,7 @@ class S3Storage(Storage):
             finally:
                 body.close()
 
-        return generate()
+        return generate(), response.get("ContentLength"), response.get("ContentRange")
 
     @contextlib.contextmanager
     def local_copy(self, key: str) -> Iterator[str]:

@@ -74,7 +74,10 @@ async def main(argv: List[str]) -> int:
                 "reranker": settings.RERANKER,
                 "min_score": settings.RETRIEVAL_MIN_SCORE,
                 "embedding_provider": settings.EMBEDDING_PROVIDER,
-                "llm_model": settings.GROQ_MODEL if settings.GROQ_API_KEY else "mock",
+                "llm_model": (
+                    settings.DEEPSEEK_MODEL if settings.LLM_PROVIDER == "deepseek"
+                    else settings.GROQ_MODEL
+                ) if settings.LLM_PROVIDER != "mock" else "mock",
             },
         )
 

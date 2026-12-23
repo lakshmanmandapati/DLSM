@@ -19,6 +19,7 @@ from app.core import health, observability
 from app.core.config import settings
 from app.core.middleware import RequestContextMiddleware, SecurityHeadersMiddleware
 from app.core.upload_limit import UploadSizeLimitMiddleware
+from app.services.llm import LLMService
 
 observability.configure_logging()
 observability.init_sentry("api")
@@ -55,9 +56,8 @@ async def lifespan(_app: FastAPI):
     if sweeper is not None:
         sweeper.cancel()
         await asyncio.gather(sweeper, return_exceptions=True)
-    from app.tasks.ingestion import information_queue, inline_queue
+    from app.tasks.ingestion import inline_queue
 
-    await information_queue.stop()
     await inline_queue.stop()
 
 
@@ -85,7 +85,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Retry-After", "X-Request-ID"],
+    expose_headers=["Retry-After", "X-Request-ID", "Accept-Ranges", "Content-Range", "Content-Length", "Content-Encoding"],
 )
 
 app.include_router(
@@ -136,8 +136,8 @@ async def health_check():
         "debug_mode": settings.DEBUG,
         "llm": {
             "provider": settings.LLM_PROVIDER,
-            "model": settings.GROQ_MODEL,
-            "api_key_configured": bool(settings.GROQ_API_KEY),
+            "model": LLMService.configured_model(),
+            "api_key_configured": bool(LLMService.configured_api_key()),
         },
         "embeddings": {
             "provider": settings.EMBEDDING_PROVIDER,

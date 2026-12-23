@@ -1,13 +1,15 @@
 """Regression checks for layout-aware ingestion and lossless recursive splitting."""
 import csv
+from types import SimpleNamespace
 
 import pymupdf
+import pytest
 from docx import Document
 from pptx import Presentation
 
 from app.services.chunker import ChunkerService, StreamingChunker
 from app.services.extractor import DocumentExtractor
-from app.services.layout import LayoutBlock
+from app.services.layout import LayoutBlock, ocr_line_blocks
 from app.services.layout_chunker import recursive_parts
 from app.services.topics import with_section_context
 
@@ -34,6 +36,43 @@ def test_recursive_chunks_use_sentences_and_keep_all_text():
     assert "".join(chunk["content"] for chunk in chunks) == text
     assert all(chunk["meta_data"]["token_count"] <= 50 for chunk in chunks)
     assert all(any(sentence in chunk["content"] for chunk in chunks) for sentence in sentences)
+
+
+@pytest.mark.parametrize("background_count", [7, 20, 21])
+def test_ocr_line_blocks_keep_a_line_item_together_at_chunk_boundary(background_count):
+    row = "1| CN.555S.070 84829900 | 1,000 Nos. 141.65 Nos. 1,41,650.00"
+    detail = "1 Jaal X 1000 = 1000 PCS |"
+    lines = [*(f"Background evidence {i}." for i in range(background_count)), row, detail]
+    blocks = ocr_line_blocks("\n".join(lines))
+    chunks = _chunks([SimpleNamespace(text="", page_number=1, meta={}, blocks=blocks)], size=80, overlap=0)
+    assert any(row in chunk["content"] and detail in chunk["content"] for chunk in chunks)
+    assert "\n".join(block.text for block in blocks) == "\n".join(lines)
+    assert all(chunk["meta_data"]["token_count"] <= 80 for chunk in chunks)
+
+
+@pytest.mark.parametrize("layout_failure", [True, False])
+def test_mixed_pdf_preserves_native_and_ocr_evidence(tmp_path, monkeypatch, layout_failure):
+    from app.core.config import settings
+    from app.services.ocr import OCRService
+    from app.services import extractor
+
+    monkeypatch.setattr(settings, "VISION_PROVIDER", "off")
+    monkeypatch.setattr(settings, "OCR_CHAR_THRESHOLD_PER_PAGE", 100)
+    path = tmp_path / "mixed.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((40, 40), "Invoice reference ABC-2026")
+        page.draw_rect(pymupdf.Rect(40, 60, 300, 200))
+        document.save(path)
+    if layout_failure:
+        monkeypatch.setattr(extractor, "pdf_blocks", lambda page: [])
+    monkeypatch.setattr(OCRService, "ocr_page", lambda page: "1| Item code | 123.45\n1 Product name |")
+    segments = list(DocumentExtractor.iter_segments(str(path), "pdf", {}, layout_aware=True))
+    chunks = _chunks(segments, size=80, overlap=0)
+    indexed = "\n".join(chunk["content"] for chunk in chunks)
+    assert "Invoice reference ABC-2026" in indexed
+    assert "1| Item code | 123.45\n1 Product name |" in indexed
+    assert all(chunk["page_number"] == 1 for chunk in chunks)
 
 
 def test_overlap_is_bounded_and_never_crosses_sections_or_pages():

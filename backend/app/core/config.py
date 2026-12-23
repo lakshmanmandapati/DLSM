@@ -114,8 +114,23 @@ class Settings(BaseSettings):
     VISION_MODEL: str = ""
     VISION_API_KEY: str = ""
     VISION_MAX_IMAGES_PER_DOCUMENT: int = 20
-    VISION_REQUESTS_PER_MINUTE: int = 10
+    VISION_REQUESTS_PER_MINUTE: int = Field(default=5, ge=1)
+    VISION_MAX_RETRIES: int = Field(default=2, ge=0, le=5)
+    VISION_TIMEOUT_SECONDS: float = Field(default=45, gt=0)
     VISION_MIN_IMAGE_COVERAGE: float = 0.3
+    VISION_SCOPE: Literal["diagrams", "legacy"] = "diagrams"
+    LAYOUT_MODEL: str = "PaddlePaddle/PP-DocLayoutV2_safetensors"
+    LAYOUT_DEVICE: str = "cpu"
+    LAYOUT_CONFIDENCE_THRESHOLD: float = Field(default=0.5, ge=0, le=1)
+    VISION_REGION_CONFIDENCE: float = Field(default=0.65, ge=0, le=1)
+    VISION_CLASSIFIER_MODEL: str = "laion/CLIP-ViT-B-32-laion2B-s34B-b79K"
+    VISION_CLASSIFIER_CONFIDENCE: float = Field(default=0.75, ge=0, le=1)
+    VISION_REGION_PADDING: float = Field(default=0.04, ge=0, le=0.25)
+    VISION_MAX_REGIONS_PER_PAGE: int = Field(default=8, ge=1)
+    VISION_MAX_IMAGE_SIDE: int = Field(default=2048, ge=384)
+    VISION_MAX_OUTPUT_TOKENS: int = Field(default=256, ge=32)
+    MATH_OCR_ENABLED: bool = True
+    MATH_OCR_MODEL: str = "PaddlePaddle/PP-FormulaNet-L_safetensors"
 
     EMBEDDING_PROVIDER: Literal["local", "openai", "gemini", "mock"] = "local"
 
@@ -149,13 +164,15 @@ class Settings(BaseSettings):
     INGESTION_INLINE_CONCURRENCY: int = 1
     INGESTION_INLINE_SWEEP_SECONDS: int = 60
 
-    LLM_PROVIDER: Literal["groq", "mock"] = "groq"
-    INFORMATION_PROFILING_ENABLED: bool = False
-    INFORMATION_PROFILE_TIMEOUT_SECONDS: int = Field(default=600, gt=0)
+    LLM_PROVIDER: Literal["groq", "deepseek", "mock"] = "groq"
 
     GROQ_API_KEY: str = ""
 
     GROQ_MODEL: str = "openai/gpt-oss-120b"
+
+    DEEPSEEK_API_KEY: str = ""
+
+    DEEPSEEK_MODEL: str = "deepseek-flash"
 
     LLM_TEMPERATURE: float = 0.1
 
@@ -163,7 +180,10 @@ class Settings(BaseSettings):
 
     AGENT_MODEL: str = ""
 
-    AGENT_MAX_STEPS: int = 6
+    AGENT_MAX_STEPS: int = Field(default=14, ge=1)
+    AGENT_MAX_TOOL_CALLS: int = Field(default=32, ge=1)
+    AGENT_MAX_PASSAGES: int = Field(default=60, ge=1)
+    AGENT_MAX_OUTPUT_TOKENS: int = Field(default=3072, ge=1)
 
     LLM_MAX_RETRIES: int = 2
     LLM_RETRY_BACKOFF_SECONDS: float = 1.0

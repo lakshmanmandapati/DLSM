@@ -3,6 +3,7 @@ import asyncio
 import logging
 import mimetypes
 import os
+import re
 import uuid
 from typing import List, Optional
 from urllib.parse import quote
@@ -24,7 +25,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.models import Chunk
+from app.models import ArchivedChunk, Chunk
 from app.models import Document
 from app.models import DocumentsRepository
 from app.models import User
@@ -33,6 +34,7 @@ from app.core.config import settings
 from app.services import audit, uploads
 from app.services.storage import (
     LocalStorage,
+    S3Storage,
     Storage,
     StorageError,
     StorageObjectNotFound,
@@ -40,7 +42,6 @@ from app.services.storage import (
     get_storage,
     new_key,
 )
-from app.services.topics import INFORMATION_JOB_KEY
 from app.tasks import ingestion
 
 
@@ -296,6 +297,7 @@ async def list_documents(
 @router.get("/{document_id}/preview")
 async def preview_document(
     document_id: uuid.UUID,
+    request: Request,
     db: AsyncSession = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_active_user),
 ):
@@ -353,6 +355,23 @@ async def preview_document(
         )
 
     try:
+        if isinstance(storage, S3Storage) and document.file_type == "pdf":
+            byte_range = None
+            range_header = request.headers.get("range")
+            if range_header:
+                byte_range = _pdf_byte_range(range_header, document.file_size)
+            chunks, length, content_range = await asyncio.to_thread(
+                storage.open_bytes, document.file_path, byte_range
+            )
+            if length is not None:
+                headers.update({"Content-Length": str(length), "Accept-Ranges": "bytes"})
+            if content_range:
+                headers["Content-Range"] = content_range
+            headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(document.filename)}"
+            return StreamingResponse(
+                chunks, media_type=media_type, headers=headers,
+                status_code=206 if content_range else 200,
+            )
         chunks = await asyncio.to_thread(storage.iter_bytes, document.file_path)
     except StorageObjectNotFound as exc:
         raise HTTPException(
@@ -366,6 +385,24 @@ async def preview_document(
         f"attachment; filename*=UTF-8''{quote(document.filename)}"
     )
     return StreamingResponse(chunks, media_type=media_type, headers=headers)
+
+
+def _pdf_byte_range(header: str, size: int) -> tuple[int, int]:
+    """Resolve a single HTTP byte range, as used by the PDF.js reader."""
+    match = re.fullmatch(r"bytes=(\d{0,20})-(\d{0,20})", header.strip())
+    if match and size > 0:
+        first, last = match.groups()
+        if first:
+            start = int(first)
+            end = min(int(last), size - 1) if last else size - 1
+            if start <= end:
+                return start, end
+        elif last and int(last) > 0:
+            return max(0, size - int(last)), size - 1
+    raise HTTPException(
+        status_code=416, detail="Requested byte range is not satisfiable.",
+        headers={"Content-Range": f"bytes */{size}"},
+    )
 
 
 async def get_org_document(
@@ -490,7 +527,6 @@ async def reindex_document(
         raise HTTPException(status_code=422, detail="chunk_overlap must be smaller than chunk_size.")
     meta.update(options)
     meta.pop("error", None)
-    meta.pop(INFORMATION_JOB_KEY, None)
     document.meta_data = meta
     document.status = "pending"
     document.error_message = None
@@ -509,34 +545,6 @@ async def reindex_document(
     return document
 
 
-@router.post(
-    "/{document_id}/information",
-    response_model=DocumentOut,
-    status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[Depends(deps.rate_limit_by_user("upload"))],
-)
-async def analyze_document_information(
-    document_id: uuid.UUID,
-    background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(deps.get_db),
-    current_user: User = Depends(deps.get_current_active_user),
-):
-    document = await get_org_document(db, document_id, current_user, for_update=True)
-    if not ingestion.information_enabled():
-        raise HTTPException(status_code=409, detail="Hosted topic analysis is disabled or the model is not configured.")
-    if document.status != "completed":
-        raise HTTPException(status_code=409, detail="Topic analysis requires an indexed document.")
-    metadata = dict(document.meta_data or {})
-    if (metadata.get(INFORMATION_JOB_KEY) or {}).get("state") in {"queued", "running"}:
-        raise HTTPException(status_code=409, detail="Topic analysis is already queued or running.")
-    job_id = ingestion.queue_information(metadata)
-    document.meta_data = metadata
-    await db.commit()
-    await db.refresh(document)
-    background_tasks.add_task(ingestion.submit_information, str(document_id), job_id)
-    return document
-
-
 @router.get("/{document_id}/chunks", response_model=List[ChunkContextOut])
 async def document_chunks(
     document_id: uuid.UUID,
@@ -549,12 +557,17 @@ async def document_chunks(
     current_user: User = Depends(deps.get_current_active_user),
 ):
     """A few consecutive chunks of a document's extracted text."""
-    document = await get_org_document(db, document_id, current_user)
+    # Hold the document lock while resolving a specific passage so it cannot
+    # move from the active index to the archive between the two read queries.
+    document = await get_org_document(db, document_id, current_user, for_update=around is not None)
+    if (document.meta_data or {}).get("quarantined"):
+        raise HTTPException(status_code=410, detail="This file was quarantined by the malware scan.")
 
     if around is not None and start is not None:
         raise HTTPException(status_code=422, detail="Choose either around or start.")
 
     centre = start or 0
+    archived_generation = None
     if around is not None:
         index = (
             await db.execute(
@@ -564,14 +577,32 @@ async def document_chunks(
             )
         ).scalar_one_or_none()
         if index is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="That passage no longer exists; the document may have been re-indexed.",
-            )
+            archived = (await db.execute(
+                select(ArchivedChunk.chunk_index, ArchivedChunk.generation_id).where(
+                    ArchivedChunk.id == around, ArchivedChunk.document_id == document.id,
+                )
+            )).one_or_none()
+            if archived is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="That passage no longer exists; the document may have been re-indexed.",
+                )
+            index, archived_generation = archived
         centre = index
 
     lower = centre - window if around is not None else centre
     upper = min(centre + (window if around is not None else 2 * window), _MAX_CHUNK_INDEX)
+
+    if archived_generation is not None:
+        rows = (await db.execute(
+            select(ArchivedChunk).where(
+                ArchivedChunk.document_id == document.id,
+                ArchivedChunk.generation_id == archived_generation,
+                ArchivedChunk.chunk_index >= lower,
+                ArchivedChunk.chunk_index <= upper,
+            ).order_by(ArchivedChunk.chunk_index)
+        )).scalars().all()
+        return [ChunkContextOut.model_validate(row).model_copy(update={"archived": True}) for row in rows]
 
     rows = (
         await db.execute(

@@ -22,6 +22,7 @@ const reasons: Record<string, string> = {
   well_cited: 'Most claims have citations',
   partly_cited: 'Some claims have citations',
   few_citations: 'Few claims have citations',
+  partial_answer: 'Some requested findings could not be verified',
   invented_citations: 'The answer referenced unknown citation numbers',
   single_source: 'One cited document',
   multiple_sources: 'Multiple cited documents',

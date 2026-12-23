@@ -1,9 +1,9 @@
-import { canReindexDocument, isAnalyzingInformation, isProcessing, readChunkSettings } from '../utils/documentOptions'
+import { canReindexDocument, isProcessing, readChunkSettings } from '../utils/documentOptions'
 import { useEffect, useRef, useState } from 'react'
 import { Download, Eye } from 'lucide-react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { downloadFile, type Authorization } from '../api/client'
-import { analyzeDocumentInformation, deleteDocument, fetchOriginal, getChunks, getDocument, reindexDocument, renameDocument } from '../api/documents'
+import { deleteDocument, fetchOriginal, getChunks, getDocument, reindexDocument, renameDocument } from '../api/documents'
 import { ChunkSettings } from '../components/documents/ChunkSettings'
 import { DocumentStatusBadge } from '../components/documents/DocumentStatusBadge'
 import { Empty, Loading, PageHeading, Problem } from '../components/workspace/Workspace'
@@ -24,8 +24,7 @@ export function DocumentDetailPage() {
 }
 
 function DocumentDetail({ auth, id }: { auth: Authorization; id: string }) {
-  const resource = useResource(id, (signal) => getDocument(auth, id, signal),
-    (data) => isProcessing(data) || isAnalyzingInformation(data))
+  const resource = useResource(id, (signal) => getDocument(auth, id, signal), isProcessing)
   const action = useAction()
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
@@ -34,7 +33,7 @@ function DocumentDetail({ auth, id }: { auth: Authorization; id: string }) {
   const repository = document?.documents_repository_id
   const busyDocument = document ? isProcessing(document) : false
   const progress = document?.meta_data.progress
-  const information = document?.meta_data.information_job
+  const vision = document?.meta_data.vision
   const paused = document?.status === 'pending' && progress?.stage === 'paused'
   const around = params.get('chunk') ?? undefined
   const requestedStart = Number(params.get('start') || 0)
@@ -69,6 +68,16 @@ function DocumentDetail({ auth, id }: { auth: Authorization; id: string }) {
             {typeof document.meta_data.word_count === 'number' && <div className="ws-row"><dt>Words</dt><dd>{document.meta_data.word_count}</dd></div>}
             {typeof document.meta_data.chunk_count === 'number' && <div className="ws-row"><dt>Chunks</dt><dd>{document.meta_data.chunk_count}</dd></div>}
           </dl>
+          {vision && <div className="ws-details text-sm" aria-label="Vision processing">
+            <h3 className="font-semibold">Vision processing</h3>
+            <p>{vision.status === 'not_applicable' ? (vision.scope === 'diagrams' ? 'No eligible charts or diagrams detected' : 'No visual content detected') : vision.status === 'disabled' ? 'Disabled' : vision.status === 'completed' ? 'Completed' : vision.status === 'partial' ? 'Partially completed' : vision.status === 'skipped' ? 'Skipped' : 'Failed'}</p>
+            {vision.model && <p className="workspace-muted">{vision.model}</p>}
+            {vision.attempted + vision.skipped > 0 && <p>{vision.succeeded} captions · {vision.failed} failed · {vision.skipped} skipped</p>}
+            {typeof vision.requests === 'number' && <p>{vision.requests} VLM requests</p>}
+            {typeof vision.usage?.total_tokens === 'number' && <p>{vision.usage.total_tokens.toLocaleString()} reported tokens</p>}
+            {vision.pages.filter((entry) => entry.reason).slice(0, 3).map((entry, index) =>
+              <p key={`${entry.page}-${index}`} className="workspace-muted">Page {entry.page}{entry.type ? ` · ${entry.type}` : ''}: {entry.reason}</p>)}
+          </div>}
           {busyDocument && <div className="text-sm" role="status">
             <p>{paused ? 'Paused, waiting to resume' : progress?.stage === 'embedding' ? 'Embedding passages' : progress?.stage === 'extracting' ? 'Extracting text' : 'Waiting for indexing'}</p>
             {progress?.stage === 'extracting' && typeof progress.pages_done === 'number' && <p>{progress.pages_done} segments processed</p>}
@@ -82,19 +91,6 @@ function DocumentDetail({ auth, id }: { auth: Authorization; id: string }) {
           {document.error_message && (busyDocument
             ? <p className="workspace-muted text-sm">{document.error_message}</p>
             : <Problem>{document.error_message}</Problem>)}
-          {document.status === 'completed' && information && (
-            isAnalyzingInformation(document)
-              ? <p className="workspace-muted text-sm" role="status">
-                {information.state === 'queued' ? 'Topic analysis queued' : `Analyzing topics · ${information.reviewed} passages reviewed`}
-              </p>
-              : information.available && information.state !== 'complete' && <button className="ws-button" type="button"
-                disabled={action.busy} onClick={() => void action.run(async () => {
-                  resource.replace(await analyzeDocumentInformation(auth, id))
-                  resource.reload()
-                })}>
-                {information.state === 'unprofiled' ? 'Analyze topics' : 'Retry topic analysis'}
-              </button>
-          )}
           <details className="ws-details">
             <summary>Technical metadata</summary>
             <div className="workspace-muted mt-2 break-all text-xs">{document.id}</div>
@@ -158,6 +154,7 @@ function Passages({ auth, document, around, start, onBrowse }: {
   const first = chunks.data?.[0]?.chunk_index
   const last = chunks.data?.at(-1)?.chunk_index
   const total = document.meta_data.chunk_count
+  const archived = chunks.data?.some((chunk) => chunk.archived) ?? false
   const hasNext = last !== undefined && (typeof total === 'number' ? last + 1 < total
     : around ? (chunks.data?.find((chunk) => chunk.id === around)?.chunk_index ?? last) + 5 === last
       : chunks.data?.length === passageWindow)
@@ -168,21 +165,22 @@ function Passages({ auth, document, around, start, onBrowse }: {
     }
   }, [around, chunks.data])
 
-  return <>
+  return <div className="conversation-scrollbar max-h-[70vh] overflow-y-auto pr-2" role="region" aria-label="Extracted passages list">
     <Problem retry={chunks.reload}>{chunks.error}</Problem>
     {chunks.loading && <Loading>Loading passages…</Loading>}
+    {archived && <p className="workspace-muted text-sm">Showing the cited passages from an earlier index of this document.</p>}
     {chunks.data?.length === 0 && <Empty>No passages were found in this range.</Empty>}
     {chunks.data?.map((chunk) => <article key={chunk.id} id={`chunk-${chunk.id}`}
       className={`workspace-panel ${around === chunk.id ? 'ws-selected' : 'workspace-tint'}`}>
       <h3 className="mb-1">{around === chunk.id && 'Cited passage · '}Passage {chunk.chunk_index + 1}{chunk.page_number !== null && ` · Page ${chunk.page_number}`}</h3>
       <p className="ws-copy text-sm">{chunk.content}</p>
     </article>)}
-    <div className="workspace-actions">
-      {Boolean(around || start) && <button className="ws-button" type="button" onClick={() => onBrowse(0)}>From beginning</button>}
-      {(first ?? 0) > 0 && <button className="ws-button" type="button" onClick={() => onBrowse(Math.max(0, first! - passageWindow))}>Previous passages</button>}
-      {hasNext && <button className="ws-button" type="button" onClick={() => onBrowse(last! + 1)}>Next passages</button>}
+    <div className="workspace-actions mt-2">
+      {Boolean(around || start) && <button className="ws-button" type="button" onClick={() => onBrowse(0)}>{archived ? 'Browse current passages' : 'From beginning'}</button>}
+      {!archived && (first ?? 0) > 0 && <button className="ws-button" type="button" onClick={() => onBrowse(Math.max(0, first! - passageWindow))}>Previous passages</button>}
+      {!archived && hasNext && <button className="ws-button" type="button" onClick={() => onBrowse(last! + 1)}>Next passages</button>}
     </div>
-  </>
+  </div>
 }
 
 function OriginalPreview({ auth, document, page }: { auth: Authorization; document: DocumentRecord; page: number }) {

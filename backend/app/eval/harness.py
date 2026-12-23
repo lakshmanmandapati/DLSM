@@ -231,7 +231,7 @@ async def llm_judge(question: str, chunks: List[Dict[str, Any]], answer: str) ->
     from app.core.config import settings
     from app.services.llm import LLMService, wrap_excerpt
 
-    if settings.LLM_PROVIDER == "mock" or not settings.GROQ_API_KEY:
+    if settings.LLM_PROVIDER == "mock" or not LLMService.configured_api_key():
         return None
     excerpts = "\n\n".join(
         f"[{i}] " + wrap_excerpt(c.get("content") or "", c.get("filename") or "unknown")

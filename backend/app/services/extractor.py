@@ -18,8 +18,8 @@ from langdetect import detect
 from pptx import Presentation
 
 from app.core.config import settings
-from app.services.ocr import OCRService
-from app.services.layout import LayoutBlock, docx_blocks, html_blocks, pdf_blocks
+from app.services.ocr import OCRService, _open_image
+from app.services.layout import LayoutBlock, docx_blocks, html_blocks, ocr_line_blocks, pdf_blocks, text_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +156,7 @@ class DocumentExtractor:
         if file_type == "pdf":
             yield from cls._iter_pdf(file_path, info, layout_aware=layout_aware)
         elif file_type in IMAGE_EXTENSIONS:
-            yield from cls._iter_image(file_path, file_type, info)
+            yield from cls._iter_image(file_path, file_type, info, layout_aware=layout_aware)
         elif file_type == "csv":
             yield from cls._iter_csv(file_path, info)
         elif file_type == "xlsx":
@@ -178,6 +178,8 @@ class DocumentExtractor:
             yield Segment(1, "\n\n".join(block.text for block in blocks), blocks=blocks)
         else:
             result = cls.extract(file_path, file_type)
+            if "error" in result.metadata:
+                raise ValueError(f"{file_type.upper()} extraction failed: {result.metadata['error']}")
             info.update(result.metadata)
             if result.needs_ocr:
                 info["needs_ocr"] = True
@@ -197,10 +199,118 @@ class DocumentExtractor:
         except Exception:
             return 0.0
 
+    @staticmethod
+    def _visual_bounds(page):
+        """Bounds of embedded pictures and vector drawings in page coordinates."""
+        bounds = None
+        for item in (*page.get_image_info(), *page.get_cdrawings()):
+            box = pymupdf.Rect(item.get("bbox", item.get("rect")))
+            # Expand thin drawing strokes so lines and chart axes are included.
+            box = pymupdf.Rect(box.x0 - 4, box.y0 - 4, box.x1 + 4, box.y1 + 4)
+            box = box * page.rotation_matrix & page.rect
+            if not box.is_empty:
+                bounds = box if bounds is None else bounds | box
+        return bounds
+
+    @classmethod
+    def _render_visual(cls, page, bounds) -> bytes:
+        """Crop small visual regions; keep the context on image-heavy pages."""
+        if page.rotation or abs(bounds) / (abs(page.rect) or 1) >= settings.VISION_MIN_IMAGE_COVERAGE:
+            return OCRService.render_page(page)
+        dpi = min(300, int(72 * (settings.OCR_MAX_PIXELS / max(abs(bounds), 1)) ** 0.5)) if settings.OCR_MAX_PIXELS > 0 else 300
+        return page.get_pixmap(dpi=max(72, dpi), clip=bounds).tobytes("png")
+
+    @staticmethod
+    def _region_annotations(image_bytes: bytes, page, page_number: int, summary: dict,
+                            captions_left: int, word_boxes=(), used_ocr=False) -> tuple[list[LayoutBlock], int, bool]:
+        """Annotate selected crops, keeping each region's page coordinates."""
+        from app.services import region_detector, vision
+
+        annotations = []
+        region_ocr = False
+        def page_box(region):
+            x0, y0, x1, y1 = region.bbox
+            return pymupdf.Rect(x0 * page.rect.width, y0 * page.rect.height,
+                                x1 * page.rect.width, y1 * page.rect.height)
+
+        with _open_image(image_bytes) as source, source.convert("RGB") as image:
+            regions = region_detector.detect_regions(image)
+            rejected = []
+            visuals, formulas, text_regions = region_detector.select_regions(image, regions, rejected)
+            if rejected:
+                summary.setdefault("filtered_regions", []).extend({"page": page_number, **r} for r in rejected)
+                for region in rejected:
+                    if region.get("classification_failed"):
+                        reason = region["reason"]
+                        vision.record_result(summary, page_number, vision.CaptionResult(error=reason),
+                                             region={k: v for k, v in region.items() if k != "reason"})
+            if not used_ocr and text_regions:
+                # Hybrid PDFs can contain native text alongside raster-only text.
+                # OCR only text blocks within raster images lacking native words.
+                images = [pymupdf.Rect(item["bbox"]) * page.rotation_matrix & page.rect
+                          for item in page.get_image_info()]
+                native_words = [pymupdf.Rect(word[:4]) * page.rotation_matrix
+                                for word in page.get_text("words")]
+                processed = []
+                for region in text_regions:
+                    box = page_box(region)
+                    if (not any(abs(box & raster) >= 0.8 * abs(box) for raster in images)
+                            or any(box.intersects(word) for word in native_words)
+                            or any(abs(box & prior) > 0.8 * min(abs(box), abs(prior)) for prior in processed)):
+                        continue
+                    extracted = OCRService.ocr_image(region.image_bytes(image))
+                    processed.append(box)
+                    region_ocr = True
+                    if extracted.strip():
+                        annotations.append(LayoutBlock("\n" + extracted.strip() + "\n", "ocr",
+                                                       bbox=tuple(box * page.derotation_matrix)))
+            if not visuals:
+                summary["non_visual_pages"].append(page_number)
+            for index, region in enumerate(visuals):
+                detail = region.metadata()
+                # Count OCR evidence inside the selected region without using text
+                # length as a filter: chart labels are valuable visual evidence.
+                if word_boxes:
+                    x0, y0, x1, y1 = region.bbox
+                    detail["ocr_words"] = sum(
+                        x0 <= (a + c) / 2 <= x1 and y0 <= (b + d) / 2 <= y1
+                        for a, b, c, d in word_boxes)
+                if index >= settings.VISION_MAX_REGIONS_PER_PAGE or captions_left <= 0:
+                    reason = ("Page vision budget exhausted" if index >= settings.VISION_MAX_REGIONS_PER_PAGE
+                              else "Document vision budget exhausted")
+                    vision.record_result(summary, page_number, None, reason, region=detail)
+                    continue
+                try:
+                    crop = region.image_bytes(image, settings.VISION_REGION_PADDING)
+                    captions_left -= 1
+                    result = vision.describe_image(crop, region_type=region.kind)
+                except Exception as exc:
+                    result = vision.CaptionResult(error=f"Region processing failed ({type(exc).__name__})")
+                vision.record_result(summary, page_number, result, region=detail)
+                if result.caption:
+                    annotations.append(LayoutBlock(vision.caption_block(result.caption), "caption",
+                                                   bbox=tuple(page_box(region) * page.derotation_matrix)))
+
+            if settings.MATH_OCR_ENABLED:
+                for region in formulas:
+                    detail = {"page": page_number, **region.metadata(), "model": settings.MATH_OCR_MODEL}
+                    try:
+                        latex = OCRService.ocr_math_region(region.image_bytes(image))
+                        if not latex:
+                            raise ValueError("Empty formula recognition")
+                        annotations.append(LayoutBlock(f"\n[Formula] {latex}\n", "paragraph",
+                                                       bbox=tuple(page_box(region) * page.derotation_matrix)))
+                        detail.update(status="succeeded", latex=latex)
+                    except Exception as exc:
+                        logger.warning("Math OCR failed on page %s: %s", page_number, type(exc).__name__)
+                        detail.update(status="failed", reason=type(exc).__name__)
+                    summary.setdefault("formulas", []).append(detail)
+        return annotations, captions_left, region_ocr
+
     @classmethod
     def _iter_pdf(cls, file_path: str, info: Dict[str, Any], *, layout_aware: bool = False) -> Iterator[Segment]:
         """Yield each page's text, OCR'ing the pages that need it."""
-        from app.services import vision
+        from app.services import region_detector, vision
 
         document = pymupdf.open(file_path)
         try:
@@ -221,8 +331,12 @@ class DocumentExtractor:
                 )
             captions_left = settings.VISION_MAX_IMAGES_PER_DOCUMENT if vision.enabled() else 0
             ocr_pages = 0
-            captions = 0
+            summary = vision.new_summary()
+            summary["scope"] = settings.VISION_SCOPE
+            summary["non_visual_pages"] = []
             blank_pdf_pages = []
+            detector_failed = False
+            selective = vision.enabled() and settings.VISION_SCOPE == "diagrams"
 
             for index in range(page_count):
                 page = document.load_page(index)
@@ -237,27 +351,78 @@ class DocumentExtractor:
                         if native - structured:
                             blocks = None
                     except Exception:
+                        blocks = None
                         logger.warning("PDF layout extraction failed on page %s; using text.", index + 1)
                 used_ocr = False
+                rendered = None
+                word_boxes = ()
                 if len(text.strip()) < settings.OCR_CHAR_THRESHOLD_PER_PAGE:
                     if page.get_images() or page.get_cdrawings() or cls._image_coverage(page) > 0:
-                        ocr_text = OCRService.ocr_page(page)
+                        if selective:
+                            rendered = OCRService.render_page(page)
+                            ocr_result = OCRService.ocr_image_with_layout(rendered)
+                            ocr_text, word_boxes = ocr_result.text, ocr_result.word_boxes
+                        else:
+                            ocr_text = OCRService.ocr_page(page)
+                        if layout_aware and ocr_text.strip():
+                            if blocks is None:
+                                # The native text may still contain readable evidence even
+                                # when its spatial layout could not be reconstructed.
+                                blocks = text_blocks(text)
+                            blocks.extend(ocr_line_blocks(ocr_text))
                         text = f"{text.strip()}\n{ocr_text}".strip()
-                        if blocks is not None and ocr_text.strip():
-                            blocks.append(LayoutBlock(ocr_text, "ocr"))
                         used_ocr = True
                         ocr_pages += 1
                     elif not text.strip():
                         blank_pdf_pages.append(index + 1)
-                if captions_left > 0 and cls._image_coverage(page) >= settings.VISION_MIN_IMAGE_COVERAGE:
-                    caption = vision.caption_image(OCRService.render_page(page))
-                    if caption:
-                        description = vision.caption_block(caption)
-                        text += description
-                        if blocks is not None:
-                            blocks.append(LayoutBlock(description, "caption"))
-                        captions += 1
-                    captions_left -= 1
+                if selective:
+                    try:
+                        # PDF objects only indicate whether rendering is needed.
+                        # A page-sized raster is never itself a caption candidate.
+                        if not (page.get_image_info() or page.get_cdrawings()):
+                            summary["non_visual_pages"].append(index + 1)
+                        elif detector_failed:
+                            vision.record_result(summary, index + 1, None, "Layout detector unavailable")
+                        else:
+                            rendered = rendered or OCRService.render_page(page)
+                            annotations, captions_left, region_ocr = cls._region_annotations(
+                                rendered, page, index + 1, summary, captions_left, word_boxes, used_ocr)
+                            if region_ocr and not used_ocr:
+                                used_ocr = True
+                                ocr_pages += 1
+                            if annotations:
+                                if layout_aware and blocks is None:
+                                    blocks = text_blocks(text)
+                                text += "".join(block.text for block in annotations)
+                                if blocks is not None:
+                                    blocks.extend(annotations)
+                    except Exception as exc:
+                        detector_failed = isinstance(exc, region_detector.LayoutModelUnavailable)
+                        logger.warning("Local layout detection failed on page %s: %s", index + 1, type(exc).__name__)
+                        vision.record_result(summary, index + 1, vision.CaptionResult(
+                            error=f"Local layout detection failed ({type(exc).__name__})"))
+                elif vision.enabled():
+                    try:
+                        bounds = cls._visual_bounds(page)
+                        if bounds is None:
+                            summary["non_visual_pages"].append(index + 1)
+                        elif captions_left <= 0:
+                            vision.record_result(summary, index + 1, None, "Document vision budget exhausted")
+                        else:
+                            captions_left -= 1
+                            result = vision.describe_image(cls._render_visual(page, bounds))
+                            vision.record_result(summary, index + 1, result)
+                            if result.caption:
+                                description = vision.caption_block(result.caption)
+                                if layout_aware and blocks is None:
+                                    blocks = text_blocks(text)
+                                text += description
+                                if blocks is not None:
+                                    blocks.append(LayoutBlock(description, "caption"))
+                    except Exception as exc:
+                        logger.warning("Vision page %s processing failed: %s", index + 1, type(exc).__name__)
+                        vision.record_result(summary, index + 1, vision.CaptionResult(
+                            error=f"Visual detection or rendering failed ({type(exc).__name__})"))
                 del page
                 if index % 25 == 24:
                     pymupdf.TOOLS.store_shrink(100)
@@ -267,8 +432,8 @@ class DocumentExtractor:
                 info.update(
                     {"ocr_applied": True, "ocr_provider": settings.OCR_PROVIDER, "ocr_pages": ocr_pages, "needs_ocr": True}
                 )
-            if captions:
-                info["vision_captions"] = captions
+            info["vision"] = summary
+            info["vision_captions"] = summary["succeeded"]
             info["blank_pdf_pages"] = blank_pdf_pages
         finally:
             document.close()
@@ -276,7 +441,8 @@ class DocumentExtractor:
 
 
     @classmethod
-    def _iter_image(cls, file_path: str, file_type: str, info: Dict[str, Any]) -> Iterator[Segment]:
+    def _iter_image(cls, file_path: str, file_type: str, info: Dict[str, Any],
+                    *, layout_aware: bool = False) -> Iterator[Segment]:
         """OCR the image, add a caption when vision is on, yield it once."""
         from app.services import vision
 
@@ -286,13 +452,23 @@ class DocumentExtractor:
         info.update(result.metadata)
         info["needs_ocr"] = True
         text = result.text
+        blocks = ocr_line_blocks(text) if layout_aware else None
+        summary = vision.new_summary()
         if vision.enabled():
-            with open(file_path, "rb") as handle:
-                caption = vision.caption_image(handle.read())
-            if caption:
-                text += vision.caption_block(caption)
-                info["vision_captions"] = 1
-        yield Segment(1, text, ocr=True)
+            if settings.VISION_MAX_IMAGES_PER_DOCUMENT <= 0:
+                vision.record_result(summary, 1, None, "Document vision budget exhausted")
+            else:
+                with open(file_path, "rb") as handle:
+                    caption_result = vision.describe_image(handle.read())
+                vision.record_result(summary, 1, caption_result)
+                if caption_result.caption:
+                    description = vision.caption_block(caption_result.caption)
+                    text += description
+                    if blocks is not None:
+                        blocks.append(LayoutBlock(description, "caption"))
+        info["vision"] = summary
+        info["vision_captions"] = summary["succeeded"]
+        yield Segment(1, text, ocr=True, blocks=blocks)
 
 
     @staticmethod
@@ -335,7 +511,7 @@ class DocumentExtractor:
                 if batch:
                     yield cls._row_segment("", header, batch, first, {})
         except Exception as exc:
-            yield Segment(1, f"CSV extraction failed: {exc}")
+            raise ValueError(f"CSV extraction failed: {exc}") from exc
         info["row_count"] = total
 
     @classmethod
@@ -345,8 +521,7 @@ class DocumentExtractor:
         try:
             workbook = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
         except Exception as exc:
-            yield Segment(1, f"Excel extraction failed: {exc}")
-            return
+            raise ValueError(f"Excel extraction failed: {exc}") from exc
         try:
             info["sheet_names"] = list(workbook.sheetnames)
             for sheet_name in workbook.sheetnames:
@@ -387,7 +562,7 @@ class DocumentExtractor:
                 if buffer:
                     yield Segment(1, "".join(buffer))
         except Exception as exc:
-            yield Segment(1, f"Text extraction failed: {exc}")
+            raise ValueError(f"Text extraction failed: {exc}") from exc
 
     @classmethod
     def _iter_layout_slides(cls, file_path: str, info: Dict[str, Any]) -> Iterator[Segment]:
@@ -676,14 +851,16 @@ class DocumentExtractor:
     def extract_txt_or_md(cls, file_path: str) -> ExtractionResult:
         """Read the file as-is. Markdown is deliberately left unrendered so the"""
         text = ""
+        metadata = {}
         try:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as handle:
                 text = handle.read()
         except Exception as exc:
             text = f"Text extraction failed: {exc}"
+            metadata["error"] = str(exc)
 
         return ExtractionResult(
-            text=text, metadata={}, language=cls.detect_language(text)
+            text=text, metadata=metadata, language=cls.detect_language(text)
         )
 
 
@@ -691,6 +868,7 @@ class DocumentExtractor:
     def extract_csv(cls, file_path: str) -> ExtractionResult:
         """Flatten a CSV into readable lines, one per row."""
         text = ""
+        metadata = {}
         try:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as handle:
                 reader = csv.reader(handle)
@@ -698,9 +876,10 @@ class DocumentExtractor:
                 text = "\n".join(rows)
         except Exception as exc:
             text = f"CSV extraction failed: {exc}"
+            metadata["error"] = str(exc)
 
         return ExtractionResult(
-            text=text, metadata={}, language=cls.detect_language(text)
+            text=text, metadata=metadata, language=cls.detect_language(text)
         )
 
 

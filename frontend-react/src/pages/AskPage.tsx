@@ -1,9 +1,9 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, Download, Ellipsis, Folder, PanelLeft, Paperclip, Plus, Search, Square, X } from 'lucide-react'
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, Download, Ellipsis, Folder, PanelLeft, PanelRight, Paperclip, Plus, Search, Square, X } from 'lucide-react'
 import { Link, useOutletContext, useSearchParams } from 'react-router-dom'
 import * as chat from '../api/ask'
-import { downloadFile, errorMessage, type Authorization } from '../api/client'
-import { listDocuments } from '../api/documents'
+import { ApiError, downloadFile, errorMessage, type Authorization } from '../api/client'
+import { getDocument, listDocuments } from '../api/documents'
 import { DocumentSelection } from '../components/documents/DocumentSelection'
 import type { WorkspaceContext } from '../components/layout/AppShell'
 import { AgentActivity, Answer, AnswerHeading, Sources } from '../components/research/Answer'
@@ -16,9 +16,11 @@ import { useResource } from '../hooks/useResource'
 import type { AgentStep, ChatMode, ChatSession, Citation } from '../types/chat'
 import type { Repository } from '../types/document'
 import { formatDateTime } from '../utils/documentFormat'
+import { groupCitedPdfPages, referencedPageCitations } from '../utils/citedPdfPages'
 import './AskPage.css'
 
 const narrowAskLayout = '(max-width: 899px)'
+const CitedPdfCanvas = lazy(() => import('../components/research/CitedPdfCanvas').then((module) => ({ default: module.CitedPdfCanvas })))
 
 function subscribeToAskLayout(onChange: () => void) {
   const query = window.matchMedia(narrowAskLayout)
@@ -61,7 +63,7 @@ function Conversations({ auth, repository, repositories }: {
   const [answering, setAnswering] = useState<string>()
   const historySearch = useRef<HTMLInputElement>(null)
   const narrow = useSyncExternalStore(subscribeToAskLayout, isNarrowAskLayout)
-  const sidebarOpen = sidebar ?? !narrow
+  const sidebarOpen = sidebar ?? false
   const sidebarLabel = sidebarOpen ? 'Hide conversations' : 'Show conversations'
   const sessions = useResource(repository, (signal) => chat.listSessions(auth, repository, signal))
   const action = useAction()
@@ -235,6 +237,7 @@ function ConversationSettings({ auth, session, open, answering, onClose, onRenam
   const dialog = useRef<HTMLDialogElement>(null)
   const heading = useId()
   const action = useAction()
+  const [confirmDelete, setConfirmDelete] = useState(false)
 
   useLayoutEffect(() => {
     const popup = dialog.current
@@ -243,7 +246,7 @@ function ConversationSettings({ auth, session, open, answering, onClose, onRenam
   }, [open])
 
   return <dialog ref={dialog} className="workspace-panel workspace-dialog" aria-labelledby={heading}
-    onCancel={(event) => { event.preventDefault(); if (!action.busy) onClose() }}>
+    onCancel={(event) => { event.preventDefault(); if (!action.busy) { setConfirmDelete(false); onClose() } }}>
     <div className="workspace-stack">
       <header className="workspace-dialog-header">
         <div className="min-w-0">
@@ -251,7 +254,7 @@ function ConversationSettings({ auth, session, open, answering, onClose, onRenam
           <p className="workspace-muted break-all text-sm">{title}</p>
         </div>
         <button className="ask-icon" type="button" aria-label="Close conversation settings" title="Close conversation settings"
-          disabled={action.busy} onClick={onClose}><X size={18} aria-hidden /></button>
+          disabled={action.busy} onClick={() => { setConfirmDelete(false); onClose() }}><X size={18} aria-hidden /></button>
       </header>
       <form className="workspace-stack" onSubmit={(event) => {
         event.preventDefault()
@@ -266,15 +269,19 @@ function ConversationSettings({ auth, session, open, answering, onClose, onRenam
         <Download size={15} aria-hidden /> Export Markdown
       </button>
       <SharePanel auth={auth} kind="session" id={id} label="Share conversation" />
-      <button className="ws-button ws-danger" type="button" disabled={action.busy || answering} onClick={() => {
-        if (window.confirm(`Delete “${title}” and all its messages?`)) {
-          void action.run(async () => {
+      {confirmDelete ? <div className="workspace-stack" role="group" aria-labelledby={`${heading}-delete`}>
+        <h3 id={`${heading}-delete`}>Delete this conversation?</h3>
+        <p className="workspace-muted text-sm">“{title}” and all its messages will be permanently deleted.</p>
+        <div className="workspace-actions justify-end">
+          <button className="ws-button" type="button" disabled={action.busy} onClick={() => setConfirmDelete(false)}>Cancel</button>
+          <button className="ws-button ws-danger" type="button" disabled={action.busy || answering} onClick={() => void action.run(async () => {
             await chat.deleteSession(auth, id)
             dialog.current?.close()
             onDeleted()
-          })
-        }
-      }}>Delete conversation</button>
+          })}>Delete conversation</button>
+        </div>
+      </div> : <button className="ws-button ws-danger" type="button" disabled={action.busy || answering}
+        onClick={() => setConfirmDelete(true)}>Delete conversation</button>}
       <Problem>{action.error}</Problem>
     </div>
   </dialog>
@@ -301,7 +308,7 @@ function Conversation({ auth, session, sidebarToggle, onUpdated, onAnsweringChan
   const { id, documents_repository_id: repository } = session
   const transcript = useResource(id, (signal) => chat.listMessages(auth, id, signal))
   const [question, setQuestion] = useState('')
-  const [mode, setMode] = useState<ChatMode>('rag')
+  const [mode, setMode] = useState<ChatMode>('agent')
   const [topK, setTopK] = useState('')
   const [selected, setSelected] = useState<string[]>([])
   const [stream, setStream] = useState(true)
@@ -311,17 +318,39 @@ function Conversation({ auth, session, sidebarToggle, onUpdated, onAnsweringChan
   const [sendError, setSendError] = useState('')
   const [rewrittenQuery, setRewrittenQuery] = useState('')
   const [awayFromLatest, setAwayFromLatest] = useState(false)
+  const [canvasPreference, setCanvasPreference] = useState<{ answerId: string; open: boolean }>()
+  const canvasToggle = useRef<HTMLButtonElement>(null)
+  const narrow = useSyncExternalStore(subscribeToAskLayout, isNarrowAskLayout)
   const request = useRef<AbortController | null>(null)
   const scrollbox = useRef<HTMLDivElement>(null)
   const shouldFollow = useRef(true)
   const options = useRef<HTMLDetailsElement>(null)
+  const latestAnswer = draft ? undefined : transcript.data?.findLast((message) => message.role === 'assistant')
+  const pageCitations = useMemo(() => referencedPageCitations(latestAnswer), [latestAnswer])
   const documents = useResource(showOptions ? repository : null, (signal) => listDocuments(auth, repository, signal),
     (items) => items.some((document) => ['pending', 'processing'].includes(document.status)))
+  const citedDocuments = useResource(pageCitations.length > 0 && latestAnswer ? latestAnswer.id : null, async (signal) => {
+    const ids = [...new Set(pageCitations.map((citation) => citation.document_id))]
+    const results = await Promise.allSettled(ids.map((documentId) => getDocument(auth, documentId, signal)))
+    return {
+      documents: results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []),
+      failed: results.some((result) => result.status === 'rejected' &&
+        !(result.reason instanceof ApiError && result.reason.status === 404)),
+    }
+  })
+  const pdfGroups = useMemo(() => groupCitedPdfPages(pageCitations, citedDocuments.data?.documents), [pageCitations, citedDocuments.data])
+  const canvasOpen = Boolean(latestAnswer && pdfGroups.length > 0 &&
+    (canvasPreference?.answerId === latestAnswer.id ? canvasPreference.open : !narrow))
+
+  function closeCanvas() {
+    if (latestAnswer) setCanvasPreference({ answerId: latestAnswer.id, open: false })
+    canvasToggle.current?.focus()
+  }
 
   useEffect(() => () => request.current?.abort(), [])
   useEffect(() => {
     if (shouldFollow.current && scrollbox.current) scrollbox.current.scrollTop = scrollbox.current.scrollHeight
-  }, [draft, transcript.data])
+  }, [draft, transcript.data, canvasOpen])
 
   async function send() {
     const message = question.trim()
@@ -368,7 +397,8 @@ function Conversation({ auth, session, sidebarToggle, onUpdated, onAnsweringChan
     setNotice('Stopped waiting for the answer. Check the refreshed transcript before sending again.')
   }
 
-  return <section className="ask-conversation" aria-label="Conversation">
+  return <div className="ask-conversation-layout" data-canvas={canvasOpen ? 'open' : 'closed'}>
+  <section className="ask-conversation" aria-label="Conversation">
     <div className="ask-transcript-wrap">
       <div ref={scrollbox} className="ask-transcript conversation-scrollbar"
         onScroll={(event) => {
@@ -393,7 +423,8 @@ function Conversation({ auth, session, sidebarToggle, onUpdated, onAnsweringChan
               <AnswerHeading />
               {draft.query && <p className="workspace-muted text-sm">Searching for “{draft.query}”</p>}
               <AgentActivity steps={draft.steps} />
-              {draft.content ? <AnswerMarkdown content={draft.content} citations={draft.citations} /> : <Loading>Preparing answer…</Loading>}
+              {draft.content ? <AnswerMarkdown content={draft.content} citations={draft.citations} />
+                : <Loading>{draft.steps.at(-1)?.summary ?? 'Preparing answer…'}</Loading>}
               <Sources citations={draft.citations} />
             </article>
           </>}
@@ -423,6 +454,12 @@ function Conversation({ auth, session, sidebarToggle, onUpdated, onAnsweringChan
                 event.currentTarget.form?.requestSubmit()
               }
             }} />
+          {latestAnswer && pdfGroups.length > 0 && <button ref={canvasToggle} className="ask-icon ask-canvas-toggle" type="button"
+            aria-label="Cited pages" title="Cited pages" aria-expanded={canvasOpen}
+            aria-controls={canvasOpen ? 'ask-cited-pages' : undefined}
+            onClick={() => setCanvasPreference({ answerId: latestAnswer.id, open: !canvasOpen })}>
+            <PanelRight size={18} aria-hidden />
+          </button>}
           {draft && stream
             ? <button type="button" className="ask-icon ask-send" aria-label="Stop response" title="Stop response" onClick={stop}>
               <Square size={15} fill="currentColor" aria-hidden />
@@ -455,8 +492,17 @@ function Conversation({ auth, session, sidebarToggle, onUpdated, onAnsweringChan
                 selected={selected} setSelected={setSelected} />}
             </fieldset>
           </details>
+          {citedDocuments.loading && <span className="workspace-muted text-xs">Finding cited pages…</span>}
+          {(citedDocuments.error || citedDocuments.data?.failed) && <button type="button" className="ask-tool" onClick={citedDocuments.reload}>Retry cited pages</button>}
         </div>
       </div>
     </div>
   </section>
+  {canvasOpen && latestAnswer && <>
+    <button className="ask-pdf-scrim" type="button" aria-label="Dismiss cited pages" onClick={closeCanvas} />
+    <Suspense fallback={<aside className="ask-pdf-panel"><Loading>Loading cited pages…</Loading></aside>}>
+      <CitedPdfCanvas key={latestAnswer.id} auth={auth} groups={pdfGroups} onClose={closeCanvas} />
+    </Suspense>
+  </>}
+  </div>
 }

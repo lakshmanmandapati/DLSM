@@ -26,7 +26,27 @@ Browser question → retrieve evidence → RAG answer or Agent tools → citatio
 
 Uploads are size- and format-checked before they are stored. Ingestion can run through Celery and Redis or inline in the API process. The extraction pipeline handles text-bearing documents and can OCR scanned PDFs and images through the configured OCR provider. Chunk embeddings are stored with their model name, and retrieval only uses embeddings produced by the currently configured model.
 
-For RAG chats, the service can rewrite follow-up questions using recent conversation history, retrieve chunks within the selected repository and optional document scope, and ask the configured LLM to answer from those chunks. Agent mode uses repository-scoped search, document-listing, and passage-reading tools. Both modes save messages and citations in the database. Streaming uses Server-Sent Events.
+For RAG chats, the service can rewrite follow-up questions using recent conversation history, retrieve chunks within the selected repository and optional document scope, and ask the configured LLM to answer from those chunks. Both modes save messages and citations in the database. Streaming uses Server-Sent Events.
+
+### Agent mode
+
+```text
+Question → Agent → Search / list / read → Evidence checks and calculations
+             ↑                                      ↓
+             └────────── Retrieved findings ────────┘
+             ↓
+         Cited answer → Answer validation → Stream and save
+```
+
+| Script | Responsibility |
+| --- | --- |
+| `app/api/v1/chat.py` | Routes the question to RAG or Agent mode, streams activity and answers, and saves the conversation. |
+| `app/services/agent.py` | Runs one Pydantic AI agent with scoped tools, per-question budgets, citation tracking, exact-phrase checks, and answer retries. |
+| `app/services/retrieval.py` | Supplies the existing hybrid RAG search, document listing, ordered passage reads, and repository-scoped exact-text scans for Agent mode. |
+| `app/services/evidence.py` | Registers passages, checks verbatim source quotes and cited numeric values, performs decimal arithmetic, and validates the final answer's citations. |
+| `app/services/llm.py` | Supplies shared answer instructions, provider clients, and the existing Quick RAG generation and streaming methods. |
+
+The Agent defaults to 14 model requests (`AGENT_MAX_STEPS`), 32 tool calls (`AGENT_MAX_TOOL_CALLS`), 60 passages across searches and section reads (`AGENT_MAX_PASSAGES`), and 3,072 output tokens per model request (`AGENT_MAX_OUTPUT_TOKENS`). Values in the local `.env` override these defaults. Agent answers are checked before they are streamed; failed checks can trigger correction, followed by recovery of independently validated claims as a marked partial answer. A citation retains its number throughout the question. Each completed search, read, exact-phrase check, calculation and answer check is reported as Agent activity. Exact-phrase checks scan normalized extracted text across the selected repository scope, including phrase matches across passage boundaries. The Agent can claim no exact match only if every document in scope has completed processing. The `calculate_year_over_year` tool computes all adjacent changes for one metric in one call. Calculation inputs must be present in retrieved source quotes. Citation and numeric checks validate source references and values, while interpreting the meaning of a passage remains the model's responsibility.
 
 ## Project map
 
@@ -82,20 +102,13 @@ For background processing, start a worker in another terminal from `backend/`:
 uv run --locked celery -A app.core.celery_app worker --pool=solo -Q celery
 ```
 
+Run a single ingestion worker in local development. Stop old workers with Ctrl+C before restarting after changing the backend code or .env, because each process loads settings at startup. The document detail page shows vision processing status, region counts, failures and reported API tokens.
+
+With `VISION_SCOPE=diagrams` (the PDF default), native text and Tesseract OCR supply text while local PP-DocLayoutV2 detects visual regions. A local CLIP classifier screens generic image regions for charts or diagrams. Only selected crops are sent to Gemini, subject to the configured confidence, per-page and per-document limits. Detected formulas can be transcribed locally with PP-FormulaNet through `OCRService`. The optional `vision-layout` dependency group is installed by the default `uv sync --locked`; Hugging Face checkpoints are downloaded and cached on first use. Set `VISION_SCOPE=legacy` to restore the previous PDF captioning behavior. Standalone image uploads retain their existing captioning path. The original PDF, page-linked region metadata, captions and embeddings support retrieval and citation.
+
 For a small local setup without Redis or a worker, set `INGESTION_MODE=inline` in `backend/.env`. Inline mode processes queued documents in the API process.
 
-New uploads default to `DEFAULT_CHUNK_STRATEGY=layout_recursive`, with a 500-token limit and up to 50 tokens of overlap within sections. The splitter uses document headings, paragraphs, lists and detected tables where available, retaining page references and section metadata. Files that contain only extracted text use recursive text splitting. Existing documents retain their stored chunks until reindexed. The upload and reindex forms also support the earlier strategies.
-
-### Enable repository topic analysis
-
-Topic analysis is off by default. Set `INFORMATION_PROFILING_ENABLED=true` and configure the Groq model to allow indexed passages to be sent to it for analysis. Documents become searchable as soon as their embeddings are ready. A separate job builds the topic inventory. With Celery, run a second worker for that queue:
-
-```bash
-uv run --locked celery -A app.core.celery_app worker -n profiling@%h -Q profiling --concurrency=1
-uv run --locked celery -A app.core.celery_app beat
-```
-
-Run the worker and beat commands in separate terminals. Beat schedules recovery for interrupted jobs. Inline mode starts a separate topic worker and runs recovery automatically. Use **Analyze topics** or **Retry topic analysis** on a ready document to build or resume its inventory using the existing passages.
+New uploads default to `DEFAULT_CHUNK_STRATEGY=layout_recursive`, with a 500-token limit and up to 50 tokens of overlap within sections. The splitter uses document headings, paragraphs, lists and detected tables where available, retaining page references and section metadata. Files that contain only extracted text use recursive text splitting. Existing documents retain their stored chunks until reindexed. Reindexing preserves earlier passages for existing citation links, and deleting the document removes its archived passages. The upload and reindex forms also support the earlier strategies.
 
 On the first run, open the frontend and choose **Create account**. Signup is available only while the installation has no account; subsequent visits use **Log in**.
 
@@ -113,7 +126,7 @@ Vite serves the UI and proxies `/api` requests to `http://127.0.0.1:8000`, prese
 
 ## Providers and storage
 
-Provider settings are defined in [backend/app/core/config.py](backend/app/core/config.py) and documented in [backend/.env.example](backend/.env.example). The default LLM provider is Groq; set `GROQ_API_KEY` and an allowed `GROQ_MODEL`. Embeddings can use local, OpenAI, Gemini, or mock providers. OCR supports Tesseract, EasyOCR, PaddleOCR, or mock. Vision processing is optional. Storage can use the local filesystem or S3-compatible object storage.
+Provider settings are defined in [backend/app/core/config.py](backend/app/core/config.py) and documented in [backend/.env.example](backend/.env.example). The default LLM provider is Groq; set `GROQ_API_KEY` and `GROQ_MODEL`. To use DeepSeek, set `LLM_PROVIDER=deepseek`, `DEEPSEEK_API_KEY`, and optionally `DEEPSEEK_MODEL` (defaults to `deepseek-flash`). Embeddings can use local, OpenAI, Gemini, or mock providers. OCR supports Tesseract, EasyOCR, PaddleOCR, or mock. Vision processing is optional. Storage can use the local filesystem or S3-compatible object storage.
 
 Mock LLM, embedding, and OCR providers are useful for development and deterministic browser checks. If using hosted or mock embeddings and you want to skip optional local embedding model dependencies, install with `uv sync --locked --no-group local-embeddings`. Changing `.env` values on a running server may require a restart; the documented local Uvicorn command watches that file.
 

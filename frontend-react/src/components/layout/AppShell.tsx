@@ -82,7 +82,7 @@ export function AppShell() {
     <div className={`bg-transparent text-slate-900 ${isRepositoryPage ? 'grid h-dvh grid-rows-[auto_minmax(0,1fr)]' : 'min-h-screen'}`}>
       <header className="sticky top-0 z-30 min-w-0 bg-transparent px-3 py-3 sm:px-6">
         <div className="mx-auto flex max-w-7xl justify-center">
-          <div className="flex max-w-full items-center gap-1 rounded-full border border-slate-200/80 bg-white/60 p-1.5 shadow-sm backdrop-blur-md sm:gap-2 sm:px-2">
+          <div className="flex max-w-full items-center gap-1 rounded-full border border-slate-200/70 bg-white/50 p-1.5 shadow-md backdrop-blur-xl backdrop-saturate-150 sm:gap-2 sm:px-2">
             <Link to={`/${repositorySearch}`} aria-label="Home" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-indigo-700 transition hover:bg-indigo-50">
               <BookOpen size={20} aria-hidden />
             </Link>

@@ -10,17 +10,16 @@ import uuid
 from typing import Optional
 
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import and_, delete, exists, func, insert, or_, select, update
+from sqlalchemy import Uuid, and_, delete, exists, func, insert, literal, or_, select, update
 
 from app.core.celery_app import celery_app
 from app.core import observability
 from app.core.config import settings
 from app.db.session import SessionLocal
-from app.models import Chunk, ChunkEmbedding
+from app.models import ArchivedChunk, Chunk, ChunkEmbedding
 from app.models import Document
 from app.services import malware
 from app.services.chunker import StreamingChunker
-from app.services.document_information import InformationSourceChanged, profile_document
 from app.services.embedding import EmbeddingRateLimited, EmbeddingService, wait_listener
 from app.services.extractor import DocumentExtractor, DocumentTooLarge
 from app.services.storage import (
@@ -28,7 +27,7 @@ from app.services.storage import (
     StorageUnavailableError,
     get_storage,
 )
-from app.services.topics import INFORMATION_JOB_KEY, INFORMATION_PROFILE_KEY, with_section_context
+from app.services.topics import with_section_context
 
 logger = logging.getLogger(__name__)
 
@@ -214,7 +213,7 @@ async def _run_on(executor, function, *args):
 def _chunking_signature(strategy: str, size: int, overlap: int) -> dict:
     """What the stored chunks were made with. A resumed run reuses them only if"""
     return {"strategy": strategy, "size": size, "overlap": overlap,
-            "version": 5 if strategy == "layout_recursive" else 4}
+            "version": 7 if strategy == "layout_recursive" else 4}
 
 
 def _embed_texts(texts: list, listener) -> list:
@@ -313,16 +312,12 @@ async def async_process_document(
                     "progress": {"stage": "completed", "embedded": state["total"], "total": state["total"]},
                 }
             )
-            information_job = queue_information(metadata) if information_enabled() else None
             document.meta_data = metadata
             document.status = "completed"
             document.error_message = None
             document.resume_after = None
 
             await db.commit()
-            if information_job:
-                dispatch_information(str(claimed_id), information_job)
-
             logger.info(
                 f"5/5 DONE: {document.filename} -> "
                 f"{state['total']} chunks in {elapsed}s. Now searchable."
@@ -367,8 +362,20 @@ async def _extract_and_chunk(
 ) -> dict:
     """PHASE A -- stages 1 to 4: fetch, scan, extract, chunk, save the text."""
     state["stage"] = "extracting"
+    # Preserve the exact old text and identifiers in the same transaction that
+    # removes the active chunks. Search and embeddings continue to use only
+    # the active index. A resumed embedding job never archives its chunks.
+    await db.execute(
+        insert(ArchivedChunk).from_select(
+            ["id", "document_id", "generation_id", "content", "chunk_index", "page_number", "meta_data", "created_at"],
+            select(
+                Chunk.id, Chunk.document_id, literal(uuid.uuid4(), type_=Uuid()),
+                Chunk.content, Chunk.chunk_index, Chunk.page_number, Chunk.meta_data, Chunk.created_at,
+            ).where(Chunk.document_id == document.id),
+        )
+    )
     await db.execute(delete(Chunk).where(Chunk.document_id == document.id))
-    for stale_key in ("chunking_complete", "chunk_count", INFORMATION_PROFILE_KEY, INFORMATION_JOB_KEY):
+    for stale_key in ("chunking_complete", "chunk_count", "vision", "vision_captions"):
         metadata.pop(stale_key, None)
     metadata["chunking"] = signature
     metadata["progress"] = {"stage": "extracting", "pages_done": 0}
@@ -413,6 +420,11 @@ async def _extract_and_chunk(
         finally:
             executor.shutdown(wait=False)
 
+    # Preserve the vision outcome even when neither OCR nor the VLM yielded text.
+    if (not job.has_text or total_chunks == 0) and "vision" in job.info:
+        metadata.update(job.info)
+        document.meta_data = dict(metadata)
+        await db.commit()
     if not job.has_text:
         raise ValueError(
             "No text could be extracted. The file may be empty, "
@@ -642,6 +654,8 @@ async def _handle_failure(
         if isinstance(exc, MalwareDetected):
             error_metadata["quarantined"] = True
             error_metadata["malware_signature"] = exc.signature
+            await db.execute(delete(ArchivedChunk).where(ArchivedChunk.document_id == document.id))
+            await db.execute(delete(Chunk).where(Chunk.document_id == document.id))
             try:
                 get_storage(document.storage_backend).delete(document.file_path)
             except Exception as delete_error:  # pragma: no cover - best effort
@@ -772,159 +786,6 @@ async def wait_for_inline_jobs() -> None:
     await inline_queue.join()
 
 
-def information_enabled() -> bool:
-    return settings.INFORMATION_PROFILING_ENABLED and settings.LLM_PROVIDER == "groq" and bool(settings.GROQ_API_KEY)
-
-
-def queue_information(metadata: dict) -> str:
-    previous = metadata.get(INFORMATION_JOB_KEY) or {}
-    checkpoint = previous.get("checkpoint")
-    job_id = str(uuid.uuid4())
-    metadata[INFORMATION_JOB_KEY] = {
-        "id": job_id, "state": "queued", "attempts": 0, "updated_at": _utcnow().isoformat(),
-        "checkpoint": checkpoint,
-        "reviewed": len(checkpoint["reviewed"]) if checkpoint else 0,
-    }
-    return job_id
-
-
-async def locked_information_document(db, document_id: str):
-    return await db.scalar(
-        select(Document).where(Document.id == uuid.UUID(document_id), Document.status == "completed")
-        .with_for_update()
-    )
-
-
-async def process_information(document_id: str, job_id: str) -> None:
-    """Analyze a searchable index independently and fence writes to that index generation."""
-    async with SessionLocal() as db:
-        document = await locked_information_document(db, document_id)
-        if document is None:
-            return
-        metadata = dict(document.meta_data or {})
-        job = dict(metadata.get(INFORMATION_JOB_KEY) or {})
-        if job.get("id") != job_id or job.get("state") != "queued":
-            return
-        if not information_enabled():
-            metadata[INFORMATION_JOB_KEY] = {**job, "state": "disabled"}
-            document.meta_data = metadata
-            await db.commit()
-            return
-        attempt = int(job.get("attempts", 0)) + 1
-        job.update(state="running", attempts=attempt, updated_at=_utcnow().isoformat())
-        metadata[INFORMATION_JOB_KEY] = job
-        document.meta_data = metadata
-        chunk_count = int(metadata.get("chunk_count") or await db.scalar(
-            select(func.count(Chunk.id)).where(Chunk.document_id == document.id)
-        ))
-        page_count = metadata.get("page_count") if document.file_type == "pdf" else None
-        await db.commit()
-
-    async def save(*, checkpoint=None, result=None, state="running") -> bool:
-        async with SessionLocal() as session:
-            current = await locked_information_document(session, document_id)
-            if current is None:
-                return False
-            current_meta = dict(current.meta_data or {})
-            current_job = dict(current_meta.get(INFORMATION_JOB_KEY) or {})
-            if (current_job.get("id"), current_job.get("state"), current_job.get("attempts")) != (job_id, "running", attempt):
-                return False
-            current_job.update(state=state, updated_at=_utcnow().isoformat())
-            if checkpoint is not None:
-                current_job["checkpoint"] = checkpoint
-                current_job["reviewed"] = len(checkpoint["reviewed"])
-            if result is not None:
-                current_meta[INFORMATION_PROFILE_KEY] = result
-                if result["status"] == "complete":
-                    current_job.pop("checkpoint", None)
-            current_meta[INFORMATION_JOB_KEY] = current_job
-            current.meta_data = current_meta
-            await session.commit()
-            return True
-
-    async def checkpoint_progress(checkpoint: dict) -> None:
-        if not await save(checkpoint=checkpoint):
-            raise InformationSourceChanged
-
-    try:
-        async with SessionLocal() as db:
-            profile = await profile_document(
-                db, uuid.UUID(document_id), chunk_count, page_count,
-                checkpoint=job.get("checkpoint"), on_checkpoint=checkpoint_progress,
-                blank_pdf_pages=metadata.get("blank_pdf_pages", []),
-            )
-        await save(result=profile, state=profile["status"])
-    except InformationSourceChanged:
-        return
-    except asyncio.CancelledError:
-        await asyncio.shield(save(state="queued" if attempt <= settings.INGESTION_MAX_RETRIES else "failed"))
-        raise
-    except SoftTimeLimitExceeded:
-        await save(state="queued" if attempt <= settings.INGESTION_MAX_RETRIES else "failed")
-    except Exception:
-        logger.exception("Document information job failed", extra={"document_id": document_id})
-        await save(state="failed")
-
-
-async def _run_inline_information(key: str, *, force: bool = False) -> None:
-    document_id, job_id = key.split(":", 1)
-    await process_information(document_id, job_id)
-
-
-information_queue = InlineQueue(_run_inline_information, name="information", concurrency=1)
-
-
-def dispatch_information(document_id: str, job_id: str) -> None:
-    """Dispatch after commit. Persisted queued jobs can also be recovered by the sweep."""
-    try:
-        if settings.INGESTION_MODE == "celery":
-            process_information_task.apply_async(args=[document_id, job_id], queue="profiling")
-        else:
-            information_queue.submit(f"{document_id}:{job_id}")
-    except Exception:
-        logger.exception("Document information dispatch failed", extra={"document_id": document_id})
-
-
-async def submit_information(document_id: str, job_id: str) -> None:
-    if settings.INGESTION_MODE == "celery":
-        await asyncio.to_thread(dispatch_information, document_id, job_id)
-    else:
-        dispatch_information(document_id, job_id)
-
-
-async def recover_information_jobs(now: datetime.datetime) -> None:
-    if not information_enabled():
-        return
-    job_field = Document.meta_data[INFORMATION_JOB_KEY]
-    state_field = job_field["state"].as_string()
-    updated_field = job_field["updated_at"].as_string()
-    queued_cutoff = (now - datetime.timedelta(seconds=60)).isoformat()
-    running_cutoff = (
-        now - datetime.timedelta(seconds=max(settings.INGESTION_SOFT_TIME_LIMIT_SECONDS, settings.INFORMATION_PROFILE_TIMEOUT_SECONDS + 180))
-    ).isoformat()
-    jobs = []
-    async with SessionLocal() as db:
-        documents = (await db.scalars(select(Document).where(
-            Document.status == "completed",
-            or_(
-                and_(state_field == "queued", updated_field <= queued_cutoff),
-                and_(state_field == "running", updated_field <= running_cutoff),
-            ),
-        ).limit(100).with_for_update(skip_locked=True))).all()
-        for document in documents:
-            metadata = dict(document.meta_data)
-            job = dict(metadata[INFORMATION_JOB_KEY])
-            exhausted = int(job.get("attempts", 0)) > settings.INGESTION_MAX_RETRIES
-            job.update(state="failed" if exhausted else "queued", updated_at=now.isoformat())
-            metadata[INFORMATION_JOB_KEY] = job
-            document.meta_data = metadata
-            if not exhausted:
-                jobs.append((str(document.id), job["id"]))
-        await db.commit()
-    for document_id, job_id in jobs:
-        dispatch_information(document_id, job_id)
-
-
 def dispatch(document_id: str) -> None:
     """Queue a document for processing in whichever way INGESTION_MODE says."""
     if settings.INGESTION_MODE == "celery":
@@ -1013,7 +874,6 @@ async def recover_stuck_documents(*, now: Optional[datetime.datetime] = None, re
         await db.commit()
 
     if requeue:
-        await recover_information_jobs(current)
         for document_id in requeued:
             try:
                 dispatch(document_id)
@@ -1057,14 +917,3 @@ def process_document_task(self, document_id: str, force: bool = False) -> str:
 def recover_stuck_documents_task() -> dict:
     """The periodic sweep, scheduled by Celery beat (see core/celery_app.py)."""
     return asyncio.run(recover_stuck_documents())
-
-
-@celery_app.task(
-    name="app.tasks.ingestion.process_information_task",
-    acks_late=True,
-    reject_on_worker_lost=True,
-    soft_time_limit=settings.INGESTION_SOFT_TIME_LIMIT_SECONDS,
-    time_limit=settings.INGESTION_TIME_LIMIT_SECONDS,
-)
-def process_information_task(document_id: str, job_id: str) -> None:
-    asyncio.run(process_information(document_id, job_id))

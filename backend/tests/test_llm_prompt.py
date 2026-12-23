@@ -2,7 +2,7 @@ import uuid
 
 import pytest
 
-from app.services.llm import LLMService
+from app.services.llm import LLMService, SYSTEM_PROMPT
 
 
 def chunk(content: str, filename: str = "handbook.pdf", page=12, **extra) -> dict:
@@ -77,6 +77,15 @@ class TestSourceAttribution:
 
 
 class TestPromptContent:
+    def test_invoice_answers_distinguish_item_codes_and_row_amounts(self):
+        assert "distinguish a product name from" in SYSTEM_PROMPT
+        assert "amount from that same row" in SYSTEM_PROMPT
+        assert "do not substitute a subtotal" in SYSTEM_PROMPT
+        normalized = " ".join(SYSTEM_PROMPT.lower().split())
+        assert "include every available field from the same row" in normalized
+        assert "always use a markdown table" in normalized
+        assert "line-item amount" in normalized
+
     def test_the_question_is_present(self):
         question = "How much annual leave do I get?"
         prompt = LLMService.build_context_prompt(question, [chunk("Text.")])

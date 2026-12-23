@@ -39,10 +39,46 @@ TABLES_AND_CHARTS_RULE = """When the answer compares several items or contains n
     "series": [{"name": "Refunds", "values": [12, 18]}], "unit": "%"}
    ```
    "type" is "bar", "line" or "pie" (pie: exactly one series). Every value
-   must be a plain number that appears in the excerpts; never estimate,
-   convert or extrapolate. Put the citations in the sentence or table that
+   must be a plain number backed by the evidence allowed in these instructions.
+   Never estimate or extrapolate. Put the citations in the sentence or table that
    introduces the chart, not inside the JSON. Do not add a chart for a
-   single number or for text."""
+   single number or for text.
+
+   For invoices and other structured records, distinguish a product name from
+   an item code or part number. If the description wraps onto another line in
+   the same table row, include both the name and code instead of treating the
+   code as the whole description. When asked for a line item's amount, use the
+   amount from that same row; do not substitute a subtotal, tax-inclusive
+   amount or invoice total. When listing invoice line items, always use a
+   Markdown table with columns for line number, description/product name, item
+   code (when present), HSN/SAC, quantity, rate and line-item amount. Include
+   every available field from the same row. Put wrapped description lines in
+   that row and cite the row in the table."""
+
+AGENT_EVIDENCE_RULE = """Use the current run's numbered excerpts as evidence for
+each factual sentence, bullet and table row. Conversation history can clarify
+the question, but its old citation numbers are not evidence for this answer.
+Use check_evidence to confirm an important or ambiguous quote against its source.
+For arithmetic (totals, differences, averages, ratios, percentages), call
+calculate with the numeric values and verbatim source quotes. Use its returned
+result and cite every input excerpt together. Use a returned calculation ID
+as an operand for further arithmetic when needed. Call calculate_year_over_year
+once per metric with values in chronological order for multi-year trends.
+Calculate only the metrics requested and avoid repeating completed calculations.
+For best and worst comparisons, state the metric and distinguish absolute
+financial values from percentage growth.
+Checked calculation results may
+also appear in tables and charts. Never invent a number or claim that a limited
+set of retrieved passages is an exhaustive inventory of all document contents.
+The list_documents tool can answer file inventory questions using its actual
+metadata, even for files that have no processed passages. For document content,
+search or read the passages first. When answering from passages, omit statements
+about retrieval coverage and repository-wide inventory counts; the application
+reports actual coverage. For file inventory questions, use the listing directly.
+Do not add an introductory "partial answer" label. If OCR makes a value
+unreadable, mark that specific value unavailable and retain the other supported
+values. If evidence checks request a correction, use the existing
+excerpts or search again within the remaining budget."""
 
 SYSTEM_PROMPT = f"""You are a precise enterprise document analyst.
 
@@ -63,6 +99,7 @@ Follow these rules strictly:
    the question back to the user, and do not add a preamble.
 6. {UNTRUSTED_CONTENT_RULE}
 7. {TABLES_AND_CHARTS_RULE}
+   Every chart value must appear in the excerpts; never convert values.
 8. A section title gives navigation context. A mention of a document type,
    such as invoices in an ERP manual, does not establish that an actual record is present.
 """
@@ -245,13 +282,13 @@ class LLMService:
         """Produce the final written answer."""
         started_at = time.perf_counter()
 
-        if settings.LLM_PROVIDER == "mock" or not settings.GROQ_API_KEY:
+        if settings.LLM_PROVIDER == "mock" or not cls.configured_api_key():
             return cls._mock_answer(question, chunks, started_at)
 
         try:
             client = cls._client()
         except ImportError:
-            logger.error("The 'groq' package is not installed. Run `uv sync --locked` in backend/.")
+            logger.error("The configured LLM provider package is not installed. Run `uv sync --locked` in backend/.")
             return cls._mock_answer(question, chunks, started_at)
 
         messages = cls.build_messages(question, chunks, history)
@@ -308,7 +345,7 @@ class LLMService:
         stats = stats if stats is not None else {}
         stats.update({"model": "mock", "prompt_tokens": 0, "completion_tokens": 0, "tokens_used": 0})
 
-        if settings.LLM_PROVIDER == "mock" or not settings.GROQ_API_KEY:
+        if settings.LLM_PROVIDER == "mock" or not cls.configured_api_key():
             mock = cls._mock_answer(question, chunks, time.perf_counter())
             words = mock["answer"].split(" ")
             for position, word in enumerate(words):
@@ -316,9 +353,17 @@ class LLMService:
             return
 
         try:
+            stream_options = (
+                {"stream_options": {"include_usage": True}}
+                if settings.LLM_PROVIDER == "deepseek"
+                else {}
+            )
             client = cls._client()
             stream, model = await cls._complete(
-                client, cls.build_messages(question, chunks, history), stream=True
+                client,
+                cls.build_messages(question, chunks, history),
+                stream=True,
+                **stream_options,
             )
             stats["model"] = model
             async for piece in stream:
@@ -343,20 +388,49 @@ class LLMService:
 
     @classmethod
     def _client(cls):
-        """The Groq async client, created once and reused."""
-        from groq import AsyncGroq
-
+        """Create and reuse the async client for the configured provider."""
         loop = asyncio.get_running_loop()
-        config = (settings.GROQ_API_KEY, settings.LLM_TIMEOUT_SECONDS)
+        api_key = cls.configured_api_key()
+        config = (settings.LLM_PROVIDER, api_key, settings.LLM_TIMEOUT_SECONDS)
         cached = cls._cached_client
         if cached is None or cached[0] is not loop or cached[1] != config:
-            client = AsyncGroq(
-                api_key=settings.GROQ_API_KEY,
-                max_retries=0,
-                timeout=settings.LLM_TIMEOUT_SECONDS,
-            )
+            if settings.LLM_PROVIDER == "groq":
+                from groq import AsyncGroq
+
+                client = AsyncGroq(
+                    api_key=api_key,
+                    max_retries=0,
+                    timeout=settings.LLM_TIMEOUT_SECONDS,
+                )
+            elif settings.LLM_PROVIDER == "deepseek":
+                from openai import AsyncOpenAI
+
+                client = AsyncOpenAI(
+                    api_key=api_key,
+                    base_url="https://api.deepseek.com",
+                    max_retries=0,
+                    timeout=settings.LLM_TIMEOUT_SECONDS,
+                )
+            else:
+                raise ValueError(f"Unsupported hosted LLM provider: {settings.LLM_PROVIDER}")
             cls._cached_client = cached = (loop, config, client)
         return cached[2]
+
+    @staticmethod
+    def configured_api_key() -> str:
+        """API key for the selected hosted provider, or empty in mock mode."""
+        if settings.LLM_PROVIDER == "deepseek":
+            return settings.DEEPSEEK_API_KEY
+        if settings.LLM_PROVIDER == "groq":
+            return settings.GROQ_API_KEY
+        return ""
+
+    @staticmethod
+    def configured_model() -> str:
+        """Primary model for the selected provider."""
+        if settings.LLM_PROVIDER == "deepseek":
+            return settings.DEEPSEEK_MODEL
+        return settings.GROQ_MODEL
 
     @staticmethod
     async def _sleep(seconds: float) -> None:
@@ -366,7 +440,7 @@ class LLMService:
     @staticmethod
     def candidate_models() -> List[str]:
         """The main model, then the fallback (if one is set and different)."""
-        models = [settings.GROQ_MODEL]
+        models = [LLMService.configured_model()]
         fallback = settings.LLM_FALLBACK_MODEL.strip()
         if fallback and fallback not in models:
             models.append(fallback)
@@ -431,7 +505,7 @@ class LLMService:
             best = chunks[0]
             preview = best.get("content", "")[:400]
             answer = (
-                "[Demo mode -- no GROQ_API_KEY configured, so this text is "
+                "[Demo mode -- no LLM API key configured, so this text is "
                 "returned directly from the top search result rather than "
                 "written by an AI.]\n\n"
                 f"The most relevant passage found was in "

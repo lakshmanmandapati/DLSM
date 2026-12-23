@@ -6,37 +6,9 @@ export interface Repository {
   updated_at: string
 }
 
-interface RepositoryTopicSource {
-  document_id: string
-  chunk_id: string
-  filename: string
-  page_number: number | null
-}
-
 export interface RepositoryDetail extends Repository {
   document_count: number
   ready_count: number
-}
-
-export interface RepositoryInformation {
-  document_count: number
-  ready_count: number
-  profiled_count: number
-  partial_count: number
-  unavailable_count: number
-  unprofiled_count: number
-  pages_reviewed: number
-  total_pdf_pages: number
-  blank_pdf_pages: number
-  unreadable_pdf_pages: number
-  active_count: number
-  total_topics: number
-  topics: Array<RepositoryTopicSource & {
-    label: string
-    summary: string
-    document_count: number
-    sources: RepositoryTopicSource[]
-  }>
 }
 
 export interface DocumentProgress {
@@ -67,12 +39,20 @@ export interface DocumentRecord {
     chunk_size?: number
     chunk_overlap?: number
     quarantined?: boolean
-    progress?: DocumentProgress
-    information_job?: {
-      state: string
-      reviewed: number
-      available: boolean
+    vision?: {
+      status: "disabled" | "not_applicable" | "completed" | "partial" | "failed" | "skipped"
+      provider: string
+      model: string | null
+      attempted: number
+      requests?: number
+      succeeded: number
+      failed: number
+      skipped: number
+      scope?: 'diagrams' | 'legacy'
+      usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number; thinking_tokens?: number }
+      pages: { page: number; status: string; attempts?: number; reason?: string; type?: string; bbox?: number[] }[]
     }
+    progress?: DocumentProgress
     [key: string]: unknown
   }
   error_message: string | null
@@ -93,6 +73,7 @@ export interface Chunk {
   chunk_index: number
   page_number: number | null
   content: string
+  archived?: boolean
 }
 
 export interface SearchRequest {

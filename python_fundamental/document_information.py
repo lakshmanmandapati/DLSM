@@ -1,4 +1,8 @@
-"""Discover a document's subjects from its indexed passages."""
+"""Archived example: LLM-based topic profiling over indexed document passages.
+
+This module was moved out of the application backend. It is retained as a
+Python learning/reference script and is not wired into the running product.
+"""
 
 import asyncio
 import json
@@ -17,7 +21,12 @@ from app.core.config import settings
 from app.models import Chunk
 from app.services.chunker import ChunkerService
 from app.services.llm import LLMService, UNTRUSTED_CONTENT_RULE, retry_after_of, status_of, wrap_excerpt
-from app.services.topics import INFORMATION_PROFILE_VERSION, label_key
+INFORMATION_PROFILE_VERSION = 2
+INFORMATION_PROFILE_TIMEOUT_SECONDS = 600
+
+
+def label_key(label: str) -> str:
+    return " ".join(label.casefold().split())
 
 logger = logging.getLogger(__name__)
 
@@ -274,7 +283,7 @@ async def profile_document(
             })
 
     try:
-        async with asyncio.timeout(settings.INFORMATION_PROFILE_TIMEOUT_SECONDS):
+        async with asyncio.timeout(INFORMATION_PROFILE_TIMEOUT_SECONDS):
             async for row in _passages(db, document_id):
                 source = sources.get(row.chunk_index)
                 if source is None or source.chunk_id != row.id:
@@ -302,7 +311,7 @@ async def profile_document(
     topics = _deduplicate(topics)
     if len(topics) > 1:
         try:
-            async with asyncio.timeout(min(180, settings.INFORMATION_PROFILE_TIMEOUT_SECONDS)):
+            async with asyncio.timeout(min(180, INFORMATION_PROFILE_TIMEOUT_SECONDS)):
                 while len(topics) > 1:
                     merged = []
                     for index in range(0, len(topics), _MERGE_INPUT):

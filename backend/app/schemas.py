@@ -4,8 +4,6 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any, Dict, List, Literal, Optional
 
-from app.core.config import settings
-from app.services.topics import INFORMATION_JOB_KEY, INFORMATION_PROFILE_KEY
 
 
 # ---- token ----
@@ -151,36 +149,6 @@ class DocumentsRepositoryOut(DocumentsRepositoryBase):
     updated_at: datetime.datetime
 
 
-class RepositoryTopicSource(BaseModel):
-    document_id: uuid.UUID
-    chunk_id: uuid.UUID
-    filename: str
-    page_number: int | None = None
-
-
-class RepositoryTopic(RepositoryTopicSource):
-    label: str
-    summary: str
-    document_count: int
-    sources: List[RepositoryTopicSource] = Field(default_factory=list)
-
-
-class RepositoryInformation(BaseModel):
-    document_count: int = 0
-    ready_count: int = 0
-    profiled_count: int = 0
-    partial_count: int = 0
-    unavailable_count: int = 0
-    unprofiled_count: int = 0
-    pages_reviewed: int = 0
-    total_pdf_pages: int = 0
-    blank_pdf_pages: int = 0
-    unreadable_pdf_pages: int = 0
-    active_count: int = 0
-    total_topics: int = 0
-    topics: List[RepositoryTopic] = Field(default_factory=list)
-
-
 class DocumentsRepositoryDetail(DocumentsRepositoryOut):
     """GET /documents_repositories/{id} -- one documents_repository, with a summary of what is in it."""
 
@@ -233,15 +201,10 @@ class DocumentOut(DocumentBase):
 
     @field_validator("meta_data", mode="before")
     @classmethod
-    def public_metadata(cls, value):
+    def omit_retired_topic_profile(cls, value):
         metadata = dict(value or {})
-        profile = metadata.pop(INFORMATION_PROFILE_KEY, None) or {}
-        job = metadata.get(INFORMATION_JOB_KEY) or {}
-        metadata[INFORMATION_JOB_KEY] = {
-            "state": job.get("state") or profile.get("status") or "unprofiled",
-            "reviewed": job.get("reviewed", profile.get("chunks_reviewed", 0)),
-            "available": settings.INFORMATION_PROFILING_ENABLED and settings.LLM_PROVIDER == "groq" and bool(settings.GROQ_API_KEY),
-        }
+        metadata.pop("information_profile", None)
+        metadata.pop("information_job", None)
         return metadata
 
     id: uuid.UUID
@@ -270,6 +233,7 @@ class ChunkContextOut(BaseModel):
     chunk_index: int
     page_number: Optional[int] = None
     content: str
+    archived: bool = False
 
 
 ChunkStrategy = Literal["layout_recursive", "topic", "fixed_size", "sentence", "markdown"]

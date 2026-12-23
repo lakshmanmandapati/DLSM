@@ -22,6 +22,90 @@ class RetrievalService:
     """Semantic search over the stored document chunks."""
 
     @staticmethod
+    async def find_exact_phrase(
+        db: AsyncSession,
+        phrase: str,
+        org_id: uuid.UUID,
+        documents_repository_id: uuid.UUID,
+        document_ids: Optional[Sequence[uuid.UUID]] = None,
+    ) -> Dict[str, Any]:
+        """Scan all extracted chunk text in scope for a case-insensitive phrase.
+
+        Unlike semantic search, this reports absence only after scanning every
+        completed document in scope. Processing and failed documents are
+        reported separately so callers cannot claim repository-wide absence.
+        Whitespace is normalized, and matches crossing chunk boundaries count.
+        """
+        normalized_phrase = " ".join(phrase.split()).casefold()
+        statement = (
+            select(Document, Chunk)
+            .outerjoin(Chunk, Chunk.document_id == Document.id)
+            .where(Document.documents_repository_id == documents_repository_id)
+            .where(Document.id.in_(list(document_ids)) if document_ids else True)
+            .join(DocumentsRepository, Document.documents_repository_id == DocumentsRepository.id)
+            .where(DocumentsRepository.org_id == org_id)
+            .order_by(Document.id, Chunk.chunk_index)
+        )
+        rows = (await db.execute(statement)).all()
+
+        documents: Dict[Any, Dict[str, Any]] = {}
+        for document, chunk in rows:
+            entry = documents.setdefault(document.id, {"document": document, "chunks": []})
+            if chunk is not None and document.status == "completed":
+                entry["chunks"].append(chunk)
+
+        hits: List[Dict[str, Any]] = []
+        indexes_complete = True
+        for entry in documents.values():
+            document = entry["document"]
+            if document.status != "completed":
+                continue
+            chunks = entry["chunks"]
+            indices = [chunk.chunk_index for chunk in chunks]
+            if indices and indices != list(range(indices[0], indices[-1] + 1)):
+                indexes_complete = False
+            if indices and indices[0] != 0:
+                indexes_complete = False
+
+            segments: List[List[Any]] = []
+            for chunk in chunks:
+                if not segments or chunk.chunk_index != segments[-1][-1].chunk_index + 1:
+                    segments.append([])
+                segments[-1].append(chunk)
+            for segment in segments:
+                parts = [" ".join((chunk.content or "").split()).casefold() for chunk in segment]
+                text = " ".join(parts)
+                starts = []
+                cursor = 0
+                for part in parts:
+                    starts.append(cursor)
+                    cursor += len(part) + 1
+                offset = text.find(normalized_phrase)
+                matched_indices = set()
+                while offset >= 0:
+                    end = offset + len(normalized_phrase)
+                    for index, start in enumerate(starts):
+                        part_end = start + len(parts[index])
+                        if start < end and part_end > offset:
+                            matched_indices.add(index)
+                    offset = text.find(normalized_phrase, offset + 1)
+                for index in sorted(matched_indices):
+                    hits.append(_as_match(segment[index], document, 1.0))
+
+        complete = indexes_complete and all(
+            entry["document"].status == "completed" for entry in documents.values()
+        )
+        return {
+            "complete": complete,
+            "indexes_complete": indexes_complete,
+            "document_count": len(documents),
+            "scanned_document_count": sum(
+                entry["document"].status == "completed" for entry in documents.values()
+            ),
+            "hits": hits,
+        }
+
+    @staticmethod
     async def search(
         db: AsyncSession,
         query: str,
@@ -127,6 +211,60 @@ class RetrievalService:
             matches = await asyncio.to_thread(reranker.rerank, query, matches)
 
         return matches[:top_k]
+
+    @staticmethod
+    async def list_documents(
+        db: AsyncSession,
+        org_id: uuid.UUID,
+        documents_repository_id: uuid.UUID,
+        document_ids: Optional[Sequence[uuid.UUID]],
+        limit: int,
+    ) -> list[Document]:
+        """List the repository files visible to the current question."""
+        statement = (
+            select(Document)
+            .join(DocumentsRepository, Document.documents_repository_id == DocumentsRepository.id)
+            .where(DocumentsRepository.org_id == org_id)
+            .where(Document.documents_repository_id == documents_repository_id)
+            .order_by(Document.created_at.desc())
+            .limit(limit)
+        )
+        if document_ids:
+            statement = statement.where(Document.id.in_(document_ids))
+        return list((await db.execute(statement)).scalars().all())
+
+    @staticmethod
+    async def read_document_section(
+        db: AsyncSession,
+        org_id: uuid.UUID,
+        documents_repository_id: uuid.UUID,
+        document_id: uuid.UUID,
+        document_ids: Optional[Sequence[uuid.UUID]],
+        start_chunk: int,
+        count: int,
+    ) -> tuple[Optional[Document], list[Dict[str, Any]]]:
+        """Read neighboring active passages with the same scope as search."""
+        statement = (
+            select(Document)
+            .join(DocumentsRepository, Document.documents_repository_id == DocumentsRepository.id)
+            .where(Document.id == document_id)
+            .where(DocumentsRepository.org_id == org_id)
+            .where(Document.documents_repository_id == documents_repository_id)
+        )
+        if document_ids:
+            statement = statement.where(Document.id.in_(document_ids))
+        document = (await db.execute(statement)).scalar_one_or_none()
+        if document is None or document.status != "completed":
+            return document, []
+
+        chunks = await db.execute(
+            select(Chunk)
+            .where(Chunk.document_id == document_id)
+            .where(Chunk.chunk_index >= start_chunk)
+            .order_by(Chunk.chunk_index)
+            .limit(count)
+        )
+        return document, [_as_match(chunk, document, 0.0) for chunk in chunks.scalars().all()]
 
     @staticmethod
     async def build_history(

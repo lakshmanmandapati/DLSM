@@ -4,7 +4,7 @@ import logging
 import uuid
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,11 +20,9 @@ from app.schemas import (
     DocumentsRepositoryDetail,
     DocumentsRepositoryOut,
     DocumentsRepositoryUpdate,
-    RepositoryInformation,
 )
 from app.services import audit, embedding_map
 from app.services.embedding import EmbeddingService
-from app.services.repository_information import get_repository_information
 from app.services.storage import get_storage
 
 logger = logging.getLogger(__name__)
@@ -94,18 +92,6 @@ async def get_documents_repository(
     return DocumentsRepositoryDetail.model_validate(documents_repository).model_copy(
         update={"document_count": total, "ready_count": ready}
     )
-
-
-@router.get("/{documents_repository_id}/information", response_model=RepositoryInformation)
-async def get_information(
-    documents_repository_id: uuid.UUID,
-    offset: int = Query(0, ge=0),
-    limit: int = Query(20, ge=1, le=50),
-    db: AsyncSession = Depends(deps.get_db),
-    current_user: User = Depends(deps.get_current_active_user),
-):
-    await get_org_documents_repository(db, documents_repository_id, current_user)
-    return await get_repository_information(db, current_user.org_id, documents_repository_id, offset=offset, limit=limit)
 
 
 @router.get("/{documents_repository_id}/embedding-map", response_model=EmbeddingMap)
